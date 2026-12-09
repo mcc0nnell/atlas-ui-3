@@ -1,0 +1,206 @@
+{
+  "case": {
+    "name": "success-light",
+    "id": "windows-xp-luna",
+    "mode": "light",
+    "fault": "none"
+  },
+  "final": {
+    "history": [
+      {
+        "theme": null,
+        "mode": null,
+        "visibility": "",
+        "failed": null,
+        "links": 0,
+        "ms": 44
+      },
+      {
+        "theme": "windows-xp-luna",
+        "mode": "light",
+        "visibility": "hidden",
+        "failed": null,
+        "links": 1,
+        "ms": 101
+      },
+      {
+        "theme": "windows-xp-luna",
+        "mode": "light",
+        "visibility": "",
+        "failed": null,
+        "links": 1,
+        "ms": 145
+      }
+    ],
+    "theme": "windows-xp-luna",
+    "mode": "light",
+    "visibility": "visible",
+    "failed": null,
+    "links": 1,
+    "saved": "windows-xp-luna",
+    "rootTextLength": 555
+  },
+  "hiddenMs": 44,
+  "timeline": [
+    {
+      "theme": "windows-xp-luna",
+      "mode": "light",
+      "visibility": "",
+      "failed": null,
+      "textLength": 0,
+      "saved": "windows-xp-luna",
+      "links": 1,
+      "ms": 145
+    },
+    {
+      "theme": "windows-xp-luna",
+      "mode": "light",
+      "visibility": "",
+      "failed": null,
+      "textLength": 650,
+      "saved": "windows-xp-luna",
+      "links": 1,
+      "ms": 535
+    },
+    {
+      "theme": "windows-xp-luna",
+      "mode": "light",
+      "visibility": "",
+      "failed": null,
+      "textLength": 555,
+      "saved": "windows-xp-luna",
+      "links": 1,
+      "ms": 896
+    },
+    {
+      "theme": "windows-xp-luna",
+      "mode": "light",
+      "visibility": "",
+      "failed": null,
+      "textLength": 555,
+      "saved": "windows-xp-luna",
+      "links": 1,
+      "ms": 1590
+    },
+    {
+      "theme": "windows-xp-luna",
+      "mode": "light",
+      "visibility": "",
+      "failed": null,
+      "textLength": 555,
+      "saved": "windows-xp-luna",
+      "links": 1,
+      "ms": 2190
+    },
+    {
+      "theme": "windows-xp-luna",
+      "mode": "light",
+      "visibility": "",
+      "failed": null,
+      "textLength": 555,
+      "saved": "windows-xp-luna",
+      "links": 1,
+      "ms": 2990
+    },
+    {
+      "theme": "windows-xp-luna",
+      "mode": "light",
+      "visibility": "",
+      "failed": null,
+      "textLength": 555,
+      "saved": "windows-xp-luna",
+      "links": 1,
+      "ms": 4191
+    },
+    {
+      "theme": "windows-xp-luna",
+      "mode": "light",
+      "visibility": "",
+      "failed": null,
+      "textLength": 555,
+      "saved": "windows-xp-luna",
+      "links": 1,
+      "ms": 5188
+    }
+  ],
+  "network": [
+    {
+      "request": "http://127.0.0.1:8976/assets/retro/windows-xp-luna.css?v=0fbad342092f",
+      "ms": 118,
+      "fault": "none"
+    },
+    {
+      "status": 200,
+      "url": "http://127.0.0.1:8976/assets/retro/windows-xp-luna.css?v=0fbad342092f",
+      "ms": 144
+    }
+  ],
+  "frames": [
+    {
+      "n": 0,
+      "ms": 72,
+      "timestamp": 1796835772.07418
+    },
+    {
+      "n": 1,
+      "ms": 255,
+      "timestamp": 1796835772.291661
+    },
+    {
+      "n": 2,
+      "ms": 743,
+      "timestamp": 1796835772.708311
+    },
+    {
+      "n": 3,
+      "ms": 781,
+      "timestamp": 1796835772.791641
+    },
+    {
+      "n": 4,
+      "ms": 801,
+      "timestamp": 1796835772.808307
+    },
+    {
+      "n": 5,
+      "ms": 820,
+      "timestamp": 1796835772.824973
+    },
+    {
+      "n": 6,
+      "ms": 831,
+      "timestamp": 1796835772.841639
+    },
+    {
+      "n": 7,
+      "ms": 842,
+      "timestamp": 1796835772.858305
+    },
+    {
+      "n": 8,
+      "ms": 847,
+      "timestamp": 1796835772.874971
+    },
+    {
+      "n": 9,
+      "ms": 888,
+      "timestamp": 1796835772.891638
+    },
+    {
+      "n": 10,
+      "ms": 908,
+      "timestamp": 1796835772.924969
+    },
+    {
+      "n": 11,
+      "ms": 913,
+      "timestamp": 1796835772.941635
+    },
+    {
+      "n": 12,
+      "ms": 5231,
+      "timestamp": 1796835777.274796
+    }
+  ],
+  "pass": true
+}

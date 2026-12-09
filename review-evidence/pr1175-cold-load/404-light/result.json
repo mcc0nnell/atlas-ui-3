@@ -1,0 +1,211 @@
+{
+  "case": {
+    "name": "404-light",
+    "id": "windows-xp-luna",
+    "mode": "light",
+    "fault": "404"
+  },
+  "final": {
+    "history": [
+      {
+        "theme": null,
+        "mode": null,
+        "visibility": "",
+        "failed": null,
+        "links": 0,
+        "ms": 84
+      },
+      {
+        "theme": "windows-xp-luna",
+        "mode": "light",
+        "visibility": "hidden",
+        "failed": null,
+        "links": 1,
+        "ms": 177
+      },
+      {
+        "theme": "light",
+        "mode": "light",
+        "visibility": "",
+        "failed": null,
+        "links": 0,
+        "ms": 650
+      }
+    ],
+    "theme": "light",
+    "mode": "light",
+    "visibility": "visible",
+    "failed": null,
+    "links": 0,
+    "saved": "windows-xp-luna",
+    "rootTextLength": 555
+  },
+  "hiddenMs": 473,
+  "timeline": [
+    {
+      "theme": null,
+      "mode": null,
+      "visibility": "",
+      "failed": null,
+      "textLength": 0,
+      "saved": "windows-xp-luna",
+      "links": 0,
+      "ms": 106
+    },
+    {
+      "theme": "windows-xp-luna",
+      "mode": "light",
+      "visibility": "hidden",
+      "failed": null,
+      "textLength": 0,
+      "saved": "windows-xp-luna",
+      "links": 1,
+      "ms": 451
+    },
+    {
+      "theme": "light",
+      "mode": "light",
+      "visibility": "",
+      "failed": null,
+      "textLength": 650,
+      "saved": "windows-xp-luna",
+      "links": 0,
+      "ms": 840
+    },
+    {
+      "theme": "light",
+      "mode": "light",
+      "visibility": "",
+      "failed": null,
+      "textLength": 555,
+      "saved": "windows-xp-luna",
+      "links": 0,
+      "ms": 1540
+    },
+    {
+      "theme": "light",
+      "mode": "light",
+      "visibility": "",
+      "failed": null,
+      "textLength": 555,
+      "saved": "windows-xp-luna",
+      "links": 0,
+      "ms": 2140
+    },
+    {
+      "theme": "light",
+      "mode": "light",
+      "visibility": "",
+      "failed": null,
+      "textLength": 555,
+      "saved": "windows-xp-luna",
+      "links": 0,
+      "ms": 2940
+    },
+    {
+      "theme": "light",
+      "mode": "light",
+      "visibility": "",
+      "failed": null,
+      "textLength": 555,
+      "saved": "windows-xp-luna",
+      "links": 0,
+      "ms": 4139
+    },
+    {
+      "theme": "light",
+      "mode": "light",
+      "visibility": "",
+      "failed": null,
+      "textLength": 555,
+      "saved": "windows-xp-luna",
+      "links": 0,
+      "ms": 5139
+    }
+  ],
+  "network": [
+    {
+      "request": "http://127.0.0.1:8976/assets/retro/windows-xp-luna.css?v=0fbad342092f",
+      "ms": 245,
+      "fault": "404"
+    },
+    {
+      "status": 404,
+      "url": "http://127.0.0.1:8976/assets/retro/windows-xp-luna.css?v=0fbad342092f",
+      "ms": 689
+    }
+  ],
+  "frames": [
+    {
+      "n": 0,
+      "ms": 180,
+      "timestamp": 1796835761.119281
+    },
+    {
+      "n": 1,
+      "ms": 800,
+      "timestamp": 1796835761.808748
+    },
+    {
+      "n": 2,
+      "ms": 848,
+      "timestamp": 1796835761.858745
+    },
+    {
+      "n": 3,
+      "ms": 883,
+      "timestamp": 1796835761.892077
+    },
+    {
+      "n": 4,
+      "ms": 934,
+      "timestamp": 1796835761.942075
+    },
+    {
+      "n": 5,
+      "ms": 979,
+      "timestamp": 1796835761.975407
+    },
+    {
+      "n": 6,
+      "ms": 1022,
+      "timestamp": 1796835762.025405
+    },
+    {
+      "n": 7,
+      "ms": 1074,
+      "timestamp": 1796835762.042071
+    },
+    {
+      "n": 8,
+      "ms": 1094,
+      "timestamp": 1796835762.075403
+    },
+    {
+      "n": 9,
+      "ms": 1122,
+      "timestamp": 1796835762.108735
+    },
+    {
+      "n": 10,
+      "ms": 1125,
+      "timestamp": 1796835762.158733
+    },
+    {
+      "n": 11,
+      "ms": 1313,
+      "timestamp": 1796835762.308727
+    },
+    {
+      "n": 12,
+      "ms": 1352,
+      "timestamp": 1796835762.375391
+    },
+    {
+      "n": 13,
+      "ms": 5266,
+      "timestamp": 1796835766.291901
+    }
+  ],
+  "pass": true
+}

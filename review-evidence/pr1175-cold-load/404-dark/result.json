@@ -1,0 +1,186 @@
+{
+  "case": {
+    "name": "404-dark",
+    "id": "dos-cga",
+    "mode": "dark",
+    "fault": "404"
+  },
+  "final": {
+    "history": [
+      {
+        "theme": null,
+        "mode": null,
+        "visibility": "",
+        "failed": null,
+        "links": 0,
+        "ms": 71
+      },
+      {
+        "theme": "dos-cga",
+        "mode": "dark",
+        "visibility": "hidden",
+        "failed": null,
+        "links": 1,
+        "ms": 128
+      },
+      {
+        "theme": "dark",
+        "mode": "dark",
+        "visibility": "",
+        "failed": null,
+        "links": 0,
+        "ms": 674
+      }
+    ],
+    "theme": "dark",
+    "mode": "dark",
+    "visibility": "visible",
+    "failed": null,
+    "links": 0,
+    "saved": "dos-cga",
+    "rootTextLength": 555
+  },
+  "hiddenMs": 546,
+  "timeline": [
+    {
+      "theme": "dos-cga",
+      "mode": "dark",
+      "visibility": "hidden",
+      "failed": null,
+      "textLength": 0,
+      "saved": "dos-cga",
+      "links": 1,
+      "ms": 147
+    },
+    {
+      "theme": "dos-cga",
+      "mode": "dark",
+      "visibility": "hidden",
+      "failed": null,
+      "textLength": 0,
+      "saved": "dos-cga",
+      "links": 1,
+      "ms": 639
+    },
+    {
+      "theme": "dark",
+      "mode": "dark",
+      "visibility": "",
+      "failed": null,
+      "textLength": 555,
+      "saved": "dos-cga",
+      "links": 0,
+      "ms": 892
+    },
+    {
+      "theme": "dark",
+      "mode": "dark",
+      "visibility": "",
+      "failed": null,
+      "textLength": 555,
+      "saved": "dos-cga",
+      "links": 0,
+      "ms": 1586
+    },
+    {
+      "theme": "dark",
+      "mode": "dark",
+      "visibility": "",
+      "failed": null,
+      "textLength": 555,
+      "saved": "dos-cga",
+      "links": 0,
+      "ms": 2186
+    },
+    {
+      "theme": "dark",
+      "mode": "dark",
+      "visibility": "",
+      "failed": null,
+      "textLength": 555,
+      "saved": "dos-cga",
+      "links": 0,
+      "ms": 2989
+    },
+    {
+      "theme": "dark",
+      "mode": "dark",
+      "visibility": "",
+      "failed": null,
+      "textLength": 555,
+      "saved": "dos-cga",
+      "links": 0,
+      "ms": 4187
+    },
+    {
+      "theme": "dark",
+      "mode": "dark",
+      "visibility": "",
+      "failed": null,
+      "textLength": 555,
+      "saved": "dos-cga",
+      "links": 0,
+      "ms": 5186
+    }
+  ],
+  "network": [
+    {
+      "request": "http://127.0.0.1:8976/assets/retro/dos-cga.css?v=0fbad342092f",
+      "ms": 180,
+      "fault": "404"
+    },
+    {
+      "status": 404,
+      "url": "http://127.0.0.1:8976/assets/retro/dos-cga.css?v=0fbad342092f",
+      "ms": 656
+    }
+  ],
+  "frames": [
+    {
+      "n": 0,
+      "ms": 178,
+      "timestamp": 1796835766.596208
+    },
+    {
+      "n": 1,
+      "ms": 824,
+      "timestamp": 1796835767.275195
+    },
+    {
+      "n": 2,
+      "ms": 905,
+      "timestamp": 1796835767.358525
+    },
+    {
+      "n": 3,
+      "ms": 953,
+      "timestamp": 1796835767.408523
+    },
+    {
+      "n": 4,
+      "ms": 1003,
+      "timestamp": 1796835767.458521
+    },
+    {
+      "n": 5,
+      "ms": 1017,
+      "timestamp": 1796835767.541851
+    },
+    {
+      "n": 6,
+      "ms": 1053,
+      "timestamp": 1796835767.575183
+    },
+    {
+      "n": 7,
+      "ms": 1067,
+      "timestamp": 1796835767.608515
+    },
+    {
+      "n": 8,
+      "ms": 5259,
+      "timestamp": 1796835771.791681
+    }
+  ],
+  "pass": true
+}
