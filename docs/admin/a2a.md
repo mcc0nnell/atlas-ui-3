@@ -40,6 +40,7 @@ and tool access.
 | `A2A_PEERS_FILE` | JSON file of peers (below). Reloaded when it changes. A missing or invalid file makes `/a2a` return 503. |
 | `A2A_STATE_FILE` | Where task grants and context aliases are saved (written with mode 600). If unset they are kept in process memory and lost on restart. |
 | `A2A_STREAM_MAX_SECONDS` | How long one SSE stream stays open (default 600, at most 3600). The run is not cancelled when a stream ends. |
+| `A2A_STREAM_TOKENS` | Stream replies as artifact chunks while the run generates (default on). |
 | `A2A_MAX_PART_BYTES` | Largest decoded file part, or serialized data part, per part (default 65536; 1024-1048576). The whole prompt stays within 16000 characters. |
 | `A2A_PUSH_ALLOWED_HOSTS` | Comma-separated hostnames (exact match) that push callbacks may target. Unset turns push off. |
 | `A2A_RATE_LIMIT_PER_MINUTE` | Requests per peer per minute (default 120; 0 = unlimited). |
@@ -85,15 +86,53 @@ blocking `SendMessage` returns before the peer gives up. For example, use 280 fo
 
 `SendStreamingMessage` and `SubscribeToTask` answer with `text/event-stream`.
 Each event is a JSON-RPC response whose `result` is a `StreamResponse`: first a
-`task` snapshot, then a `statusUpdate` for each state change. A completed task
-sends one `artifactUpdate` (`lastChunk: true`) with the final reply just before
-its closing `statusUpdate`. The stream ends when the task finishes or pauses for
-input, or after `A2A_STREAM_MAX_SECONDS` (then use `SubscribeToTask` or
-`GetTask`). ATLAS exposes a run's reply only when the run completes, so there
-are no partial-reply chunks. Errors found before the stream starts (bad
-params, unknown task, wrong peer) are ordinary JSON-RPC errors, not SSE.
+`task` snapshot, then `statusUpdate` events for state changes, and the reply as
+`artifactUpdate` events. Errors found before the stream starts (bad params,
+unknown task, wrong peer) are ordinary JSON-RPC errors, not SSE.
 `SubscribeToTask` on a finished task returns -32004. Idle streams send `:`
-keepalive comments.
+keepalive comments. A stream ends when the task finishes or pauses for input,
+or after `A2A_STREAM_MAX_SECONDS` (the run is not cancelled; use
+`SubscribeToTask` or `GetTask`).
+
+### Token streaming
+
+While a run is generating, ATLAS publishes each token to the run registry
+(`RunRegistry.note_stream_token`). The A2A stream registers an opt-in listener
+(`add_token_listener`) for the task and forwards the text as artifact chunks
+(`A2A_STREAM_TOKENS`, default on; off falls back to one artifact at the end).
+The registry hook costs one empty-dict test per token when nobody listens, is
+exception-safe, and changes nothing else.
+
+- All chunks use one stable `artifactId` (the same one `GetTask` returns for
+  the final reply). The first chunk has `append: false`, later ones
+  `append: true`. Several tokens that arrive between two sends are coalesced
+  into one chunk (at most one chunk every ~100 ms).
+- **Segments.** A run that calls tools streams several token segments
+  (narration, then the answer). When a new segment starts the next chunk has
+  `append: false`, which replaces what the client holds with the new segment;
+  the last segment, the answer, is what remains.
+- **Late subscribers.** `SubscribeToTask` (or a reconnect) first sends the open
+  segment's text so far as an `append: false` chunk, then continues live.
+- **Closing.** When the run completes, the streamed text is compared with the
+  completed answer (ignoring trailing whitespace). If they are equal, the
+  artifact is closed by an empty `append: true` chunk with `lastChunk: true`.
+  If they differ (a segment that never streamed, a truncated or edited result,
+  text dropped for a slow consumer), a **full non-append artifact** with the
+  completed answer and `lastChunk: true` follows, so a client that keeps the
+  last artifact always ends with exactly the completed answer. A run that is
+  cancelled, fails or pauses closes the artifact with an empty `lastChunk` chunk
+  and `metadata.partial: true`; the text sent so far is not a completed answer.
+- **Backpressure.** The listener only appends to a bounded buffer (64 K
+  characters per stream) and wakes the stream; it never waits, so a slow client
+  cannot slow the run. Past the bound the rest of that segment is dropped
+  (never a hole in the middle) and the full answer is sent at the end. A stream
+  tracks at most 200 K characters of a segment for the comparison; beyond that
+  it also sends the full answer at the end.
+- Only the replica that runs the task has tokens. On another replica, or for a
+  run that never streams, the stream behaves as before (one artifact at the
+  end). Observer grants never receive tokens. `GetTask`, the blocking
+  `SendMessage` path and push notifications are unchanged: they carry the
+  completed reply only.
 
 ## File and data parts
 
@@ -189,7 +228,7 @@ unsigned card.
 ## Known gaps (follow-ups)
 
 - True A2A 0.3 wire compatibility (`kind` fields, lower-case task states, flat results, the 0.3 card shape, no `A2A-Version` header)
-- Partial-reply streaming (needs run-level token events from the agent-runs layer)
+- Token streaming across replicas (only the replica running the task has the tokens)
 - Extended Agent Card (`GetExtendedAgentCard`), gRPC and HTTP+JSON bindings
 - Image, PDF and other binary parts; `url` parts
 - Push delivery that survives restarts, and pinning the resolved address to the connection
