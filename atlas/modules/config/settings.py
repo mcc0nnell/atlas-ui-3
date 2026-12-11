@@ -1117,6 +1117,24 @@ class AppSettings(BaseSettings):
         ),
         validation_alias=AliasChoices("A2A_PUSH_ALLOWED_HOSTS"),
     )
+    a2a_rate_limit_per_minute: int = Field(
+        120,
+        ge=0,
+        description="A2A requests per peer per minute (0 = unlimited); peers can override it.",
+        validation_alias=AliasChoices("A2A_RATE_LIMIT_PER_MINUTE"),
+    )
+    a2a_launch_limit_per_minute: int = Field(
+        20,
+        ge=0,
+        description="A2A SendMessage / SendStreamingMessage calls per peer per minute (0 = unlimited).",
+        validation_alias=AliasChoices("A2A_LAUNCH_LIMIT_PER_MINUTE"),
+    )
+    a2a_max_streams_per_peer: int = Field(
+        4,
+        ge=0,
+        description="Open A2A SSE streams per peer (0 = unlimited); peers can override it.",
+        validation_alias=AliasChoices("A2A_MAX_STREAMS_PER_PEER"),
+    )
     tool_approval_timeout_seconds: int = Field(
         300,
         ge=0,

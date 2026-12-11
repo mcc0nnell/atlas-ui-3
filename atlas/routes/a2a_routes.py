@@ -37,6 +37,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from atlas.core.agent_runs_paths import A2A_CARD_PATH, A2A_RPC_PATH
+from atlas.routes.a2a_limits import RateLimiter
 from atlas.routes.a2a_protocol import (
     ACCEPTED_INPUT_MODES,
     DEFAULT_MAX_PART_BYTES,
@@ -64,6 +65,8 @@ TASK_NOT_FOUND, TASK_NOT_CANCELABLE, PUSH_NOT_SUPPORTED = -32001, -32002, -32003
 UNSUPPORTED_OPERATION, CONTENT_TYPE_NOT_SUPPORTED, VERSION_NOT_SUPPORTED = -32004, -32005, -32009
 # Implementation-defined server error: ATLAS refused to admit or continue the run.
 RUN_REFUSED = -32050
+RATE_LIMITED = -32051
+LAUNCH_METHODS = frozenset({"SendMessage", "SendStreamingMessage"})
 
 _UNSUPPORTED = {
     "GetExtendedAgentCard": UNSUPPORTED_OPERATION,
@@ -87,6 +90,8 @@ class Peer:
     model: str = ""
     compliance_level: Optional[str] = None
     allow_approval_pause: bool = False
+    rate_limit_per_minute: Optional[int] = None
+    max_streams: Optional[int] = None
 
     @property
     def can_launch(self) -> bool:
@@ -110,7 +115,8 @@ def parse_peers(document: Any) -> tuple[Peer, ...]:
         raise ValueError("Expected an object with a 'peers' list")
     peers, names, digests = [], set(), set()
     allowed = {"name", "token_sha256", "task_ids", "user", "workspace", "model",
-               "compliance_level", "allow_approval_pause"}
+               "compliance_level", "allow_approval_pause", "rate_limit_per_minute",
+               "max_streams"}
     for entry in document["peers"]:
         if not isinstance(entry, dict) or set(entry) - allowed:
             raise ValueError("Invalid peer entry")
@@ -131,12 +137,19 @@ def parse_peers(document: Any) -> tuple[Peer, ...]:
         level = entry.get("compliance_level")
         if level is not None and not isinstance(level, str):
             raise ValueError(f"Peer {name}: invalid compliance_level")
+        limits = {}
+        for key in ("rate_limit_per_minute", "max_streams"):
+            value = entry.get(key)
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"Peer {name}: {key} must be a non-negative integer")
+            limits[key] = value
         names.add(name)
         digests.add(digest)
         peers.append(Peer(
             name=name, token_sha256=bytes.fromhex(digest), task_ids=frozenset(task_ids),
             user=scope[0], workspace=scope[1], model=scope[2], compliance_level=level,
             allow_approval_pause=bool(entry.get("allow_approval_pause", False)),
+            **limits,
         ))
     return tuple(peers)
 
@@ -359,6 +372,10 @@ class Backend:
     stream_timeout: float = 600.0
     max_part_bytes: int = DEFAULT_MAX_PART_BYTES
     push: PushPolicy = field(default_factory=PushPolicy)
+    limiter: RateLimiter = field(default_factory=RateLimiter)
+    rate_limit_per_minute: int = 120
+    launch_limit_per_minute: int = 20
+    max_streams: int = 4
     watch_interval: float = 2.0
     push_watch_max: float = 3600.0
     keepalive_interval: float = 15.0
@@ -630,7 +647,10 @@ def sse_frame(payload: dict) -> bytes:
     return b"data: " + json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n\n"
 
 
-async def sse_stream(reply: StreamReply) -> AsyncIterator[bytes]:
+async def sse_stream(reply: StreamReply, on_open: Optional[Callable[[], None]] = None,
+                     on_close: Optional[Callable[[], None]] = None) -> AsyncIterator[bytes]:
+    if on_open:
+        on_open()
     try:
         async for event in reply.events:
             if event is None:
@@ -644,6 +664,9 @@ async def sse_stream(reply: StreamReply) -> AsyncIterator[bytes]:
     except Exception:
         logger.exception("A2A stream failed")
         yield sse_frame(rpc_error(reply.request_id, INTERNAL, "Internal error"))
+    finally:
+        if on_close:
+            on_close()
 
 
 # ---------------------------------------------------------------------------
@@ -980,12 +1003,25 @@ def _settings(factory: Any) -> Any:
     return getattr(factory.get_config_manager(), "app_settings", None)
 
 
+def _limit(peer_value: Optional[int], default: int) -> int:
+    return default if peer_value is None else peer_value
+
+
+def _rate_limited(wait: int, request_id: Any = None, message: str = "Rate limit exceeded"):
+    body = rpc_error(request_id if type(request_id) in (str, int) else None, RATE_LIMITED, message,
+                     {"retryAfterSeconds": wait})
+    return _json(429, body, {"Retry-After": str(wait)})
+
+
 def _json(status: int, body: dict, headers: Optional[dict] = None) -> JSONResponse:
     return JSONResponse(status_code=status, content=body, headers=headers)
 
 
 def _not_found() -> JSONResponse:
     return _json(404, {"detail": "Not Found"})
+
+
+_LIMITER = RateLimiter()
 
 
 def default_backend(factory: Any, settings: Any) -> Backend:
@@ -1008,6 +1044,10 @@ def default_backend(factory: Any, settings: Any) -> Backend:
         cancel=cancel_api_run_addressed,
         store=get_store(getattr(settings, "a2a_state_file", None) or None),
         blocking_timeout=max(0.0, min(timeout, 600.0)),
+        limiter=_LIMITER,
+        rate_limit_per_minute=int(getattr(settings, "a2a_rate_limit_per_minute", 120) or 0),
+        launch_limit_per_minute=int(getattr(settings, "a2a_launch_limit_per_minute", 20) or 0),
+        max_streams=int(getattr(settings, "a2a_max_streams_per_peer", 4) or 0),
         stream_timeout=max(1.0, min(float(getattr(settings, "a2a_stream_max_seconds", 600) or 600),
                                     3600.0)),
         push=PushPolicy(allowed_hosts=parse_allowed_hosts(
@@ -1062,6 +1102,11 @@ async def a2a_rpc(
         logger.warning("A2A request with a missing or invalid peer token")
         return _json(401, {"detail": "A valid bearer token is required."},
                      {"WWW-Authenticate": "Bearer"})
+    backend = build_backend(factory, settings)
+    wait = backend.limiter.check(
+        peer.name, "all", _limit(peer.rate_limit_per_minute, backend.rate_limit_per_minute))
+    if wait:
+        return _rate_limited(wait)
     body = await request.body()
     if len(body) > MAX_BODY_BYTES:
         return _json(413, {"detail": "Request too large"})
@@ -1075,9 +1120,18 @@ async def a2a_rpc(
         return _json(200, rpc_error(request_id, VERSION_NOT_SUPPORTED,
                                     "Only A2A protocol version 1.0 is supported",
                                     {"supported": [PROTOCOL_VERSION]}))
-    reply = await dispatch(payload, peer, build_backend(factory, settings))
+    if isinstance(payload, dict) and payload.get("method") in LAUNCH_METHODS:
+        wait = backend.limiter.check(peer.name, "launch", backend.launch_limit_per_minute)
+        if wait:
+            return _rate_limited(wait, payload.get("id"))
+    reply = await dispatch(payload, peer, backend)
     if isinstance(reply, StreamReply):
+        cap = _limit(peer.max_streams, backend.max_streams)
+        if cap and backend.limiter.streams_open(peer.name) >= cap:
+            return _rate_limited(5, payload.get("id"), "Too many open streams")
         return StreamingResponse(
-            sse_stream(reply), media_type="text/event-stream",
+            sse_stream(reply, lambda: backend.limiter.stream_opened(peer.name),
+                       lambda: backend.limiter.stream_closed(peer.name)),
+            media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
     return JSONResponse(reply, media_type="application/a2a+json")
