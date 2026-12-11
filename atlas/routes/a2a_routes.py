@@ -349,6 +349,10 @@ def agent_card(endpoint: str, version: str, *, allow_http: bool = False,
             "httpAuthSecurityScheme": {"scheme": "Bearer"},
         }},
         "securityRequirements": [{"schemes": {"peerBearer": {"list": []}}}],
+        # Pre-1.0 form of the same requirement: clients that predate
+        # securityRequirements (for example Hermes' a2a_discover) read this
+        # field to tell whether the agent needs credentials.
+        "security": [{"peerBearer": []}],
         "skills": [{
             "id": "atlas-agent-run", "name": "ATLAS agent run",
             "description": (
