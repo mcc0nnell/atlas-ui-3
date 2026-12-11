@@ -6,7 +6,7 @@ The caller must authorize the run before invoking the projection.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 from uuid import NAMESPACE_URL, uuid5
 
 PROTOCOL_VERSION = "1.0"
@@ -18,71 +18,127 @@ _STATE = {
     "failed": "TASK_STATE_FAILED",
     "cancelled": "TASK_STATE_CANCELED",
 }
+TERMINAL_RUN_STATES = frozenset({"completed", "failed", "cancelled"})
+# SendMessage stops blocking at a terminal or an interrupted state (spec 3.2.2).
+SETTLED_RUN_STATES = TERMINAL_RUN_STATES | {"waiting_for_input"}
+_RESULT_READY = {"available": False, "available_truncated": True}
+_TEXT_PART_KEYS = {"text", "mediaType", "metadata"}
+_MESSAGE_KEYS = {
+    "messageId", "role", "parts", "contextId", "taskId", "metadata",
+    "extensions", "referenceTaskIds",
+}
+MAX_ID_LENGTH = 200
 
 
-def project_task(run: Mapping[str, Any]) -> dict[str, Any]:
-    """Translate a previously authorized run; do not expose internal metadata."""
+class ContentTypeError(ValueError):
+    """A part whose media type this agent does not accept (ContentTypeNotSupportedError)."""
+
+
+def version_supported(value: Optional[str]) -> bool:
+    """Major.Minor match against 1.0; a missing value means 0.3 (spec 3.2.6)."""
+    value = (value or "").strip() or "0.3"
+    parts = value.split(".")
+    return len(parts) >= 2 and parts[0] == "1" and parts[1] == "0" and all(
+        p.isdigit() for p in parts
+    )
+
+
+def project_task(
+    run: Mapping[str, Any],
+    *,
+    context_id: Optional[str] = None,
+    include_result: bool = True,
+) -> dict[str, Any]:
+    """Translate a previously authorized run; do not expose internal metadata.
+
+    ``context_id`` replaces the ATLAS conversation id with the caller-facing
+    context alias. ``include_result`` False yields a status-only task.
+    """
     run_id = run["run_id"]
-    context_id = run["conversation_id"]
+    context = context_id if context_id is not None else run["conversation_id"]
     if not isinstance(run_id, str) or not run_id:
         raise ValueError("Missing run identity")
-    if not isinstance(context_id, str) or not context_id:
+    if not isinstance(context, str) or not context:
         raise ValueError("Missing context identity")
     state = _STATE.get(run["status"])
     if state is None:
         raise ValueError("Unsupported run state")
-    status = {"state": state}
+    status: dict[str, Any] = {"state": state}
     if run.get("updated_at") is not None:
         status["timestamp"] = datetime.fromtimestamp(
             run["updated_at"], tz=timezone.utc
         ).isoformat().replace("+00:00", "Z")
-    task: dict[str, Any] = {
-        "id": run_id,
-        "contextId": context_id,
-        "status": status,
-    }
+    task: dict[str, Any] = {"id": run_id, "contextId": context, "status": status}
     result = run.get("result")
+    truncated = _RESULT_READY.get(run.get("result_status"))
     if (
-        state == "TASK_STATE_COMPLETED"
-        and run.get("result_status") == "available"
+        include_result
+        and state == "TASK_STATE_COMPLETED"
+        and truncated is not None
         and isinstance(result, str)
         and result
     ):
-        task["artifacts"] = [{
+        artifact: dict[str, Any] = {
             "artifactId": str(uuid5(NAMESPACE_URL, f"atlas:run:{run_id}:reply")),
             "name": "Final reply",
             "parts": [{"text": result}],
-        }]
+        }
+        if truncated:
+            artifact["metadata"] = {"truncated": True}
+        task["artifacts"] = [artifact]
     return task
 
 
-def parse_new_message(params: Mapping[str, Any]) -> tuple[str, str]:
-    """Validate the text-only pilot envelope, without admitting or executing it.
+def _check_id(value: Any, what: str) -> Optional[str]:
+    if value is None:
+        return None
+    if (not isinstance(value, str) or not value.strip() or len(value) > MAX_ID_LENGTH
+            or not value.isprintable()):
+        raise ValueError(f"Invalid {what}")
+    return value
+
+
+def parse_message(message: Any) -> dict[str, Any]:
+    """Validate a text-only user Message; returns id, text, taskId, contextId.
 
     Identity, workspace, model, and authorization must come from the trusted
-    caller context, never from message fields or metadata.
+    caller context, never from message fields or metadata (metadata is ignored).
     """
-    if params.get("tenant") or params.get("configuration"):
-        raise ValueError("Tenant or configuration not supported by this pilot")
-    message = params.get("message")
     if not isinstance(message, dict) or message.get("role") != "ROLE_USER":
         raise ValueError("Expected a user message")
-    if message.get("taskId") or message.get("contextId"):
-        raise ValueError("Continuation not supported by this pilot")
-    message_id = message.get("messageId")
-    if not isinstance(message_id, str) or not message_id.strip() or len(message_id) > 200:
+    if set(message) - _MESSAGE_KEYS:
+        raise ValueError("Unsupported message fields")
+    message_id = _check_id(message.get("messageId"), "message identifier")
+    if message_id is None:
         raise ValueError("Invalid message identifier")
     parts = message.get("parts")
     if not isinstance(parts, list) or not 1 <= len(parts) <= 64:
         raise ValueError("Expected text parts")
     texts = []
     for part in parts:
-        if not isinstance(part, dict) or set(part) != {"text"}:
-            raise ValueError("Only plain text parts are supported")
+        if not isinstance(part, dict) or "text" not in part or set(part) - _TEXT_PART_KEYS:
+            raise ContentTypeError("Only plain text parts are supported")
+        if part.get("mediaType", "text/plain") != "text/plain":
+            raise ContentTypeError("Only text/plain parts are supported")
         if not isinstance(part["text"], str):
             raise ValueError("Invalid text part")
         texts.append(part["text"])
     text = "\n".join(texts)
     if not text.strip() or len(text) > 16000:
         raise ValueError("Invalid message length")
-    return message_id, text
+    return {
+        "message_id": message_id,
+        "text": text,
+        "task_id": _check_id(message.get("taskId"), "task identifier"),
+        "context_id": _check_id(message.get("contextId"), "context identifier"),
+    }
+
+
+def parse_new_message(params: Mapping[str, Any]) -> tuple[str, str]:
+    """Pilot envelope: a fresh text-only message with no continuation."""
+    if params.get("tenant") or params.get("configuration"):
+        raise ValueError("Tenant or configuration not supported by this pilot")
+    parsed = parse_message(params.get("message"))
+    if parsed["task_id"] or parsed["context_id"]:
+        raise ValueError("Continuation not supported by this pilot")
+    return parsed["message_id"], parsed["text"]

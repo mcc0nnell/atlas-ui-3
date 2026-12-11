@@ -1060,6 +1060,41 @@ class AppSettings(BaseSettings):
         ),
         validation_alias=AliasChoices("AGENT_RUNS_API_KEY"),
     )
+    # Inbound A2A 1.0 (atlas/routes/a2a_routes.py). Off by default; also needs
+    # the agent-runs API ground above. Peers come from a JSON file holding only
+    # SHA-256 token hashes and each peer's fixed user, workspace and model.
+    feature_a2a_enabled: bool = Field(
+        False,
+        description="Serve the A2A Agent Card and the /a2a JSON-RPC endpoint.",
+        validation_alias=AliasChoices("FEATURE_A2A_ENABLED"),
+    )
+    a2a_public_url: Optional[str] = Field(
+        default=None,
+        description="The /a2a URL advertised in the Agent Card (HTTPS unless A2A_ALLOW_HTTP_URL).",
+        validation_alias=AliasChoices("A2A_PUBLIC_URL"),
+    )
+    a2a_allow_http_url: bool = Field(
+        False,
+        description="Allow a plain-HTTP A2A_PUBLIC_URL, for an internal network only.",
+        validation_alias=AliasChoices("A2A_ALLOW_HTTP_URL"),
+    )
+    a2a_peers_file: Optional[str] = Field(
+        default=None,
+        description="JSON file of A2A peers (see docs/admin/a2a.md).",
+        validation_alias=AliasChoices("A2A_PEERS_FILE"),
+    )
+    a2a_state_file: Optional[str] = Field(
+        default=None,
+        description="Where A2A task grants and context aliases persist (process memory if unset).",
+        validation_alias=AliasChoices("A2A_STATE_FILE"),
+    )
+    a2a_blocking_timeout_seconds: int = Field(
+        60,
+        ge=0,
+        le=600,
+        description="How long a blocking SendMessage waits for the run to settle.",
+        validation_alias=AliasChoices("A2A_BLOCKING_TIMEOUT_SECONDS"),
+    )
     tool_approval_timeout_seconds: int = Field(
         300,
         ge=0,

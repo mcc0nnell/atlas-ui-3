@@ -42,13 +42,23 @@ class TestTaskProjection(unittest.TestCase):
         for status, result_status in (
             ("running", "available"),
             ("failed", "available"),
-            ("completed", "available_truncated"),
             ("completed", "unavailable"),
         ):
             with self.subTest(status=status, result_status=result_status):
                 self.assertNotIn("artifacts", project_task(record(
                     status=status, result_status=result_status, result="partial"
                 )))
+
+    def test_truncated_result_is_an_artifact_marked_truncated(self):
+        task = project_task(record(
+            status="completed", result_status="available_truncated", result="partial"))
+        self.assertEqual(task["artifacts"][0]["parts"], [{"text": "partial"}])
+        self.assertEqual(task["artifacts"][0]["metadata"], {"truncated": True})
+
+    def test_status_only_projection(self):
+        run = record(status="completed", result_status="available", result="Hello")
+        self.assertNotIn("artifacts", project_task(run, include_result=False))
+        self.assertEqual(project_task(run, context_id="alias")["contextId"], "alias")
 
     def test_internal_metadata_not_exposed(self):
         task = project_task(record(

@@ -1,0 +1,633 @@
+"""Inbound A2A 1.0 (JSON-RPC binding) over the agent-runs machinery.
+
+``GET /.well-known/agent-card.json`` serves the Agent Card and ``POST /a2a``
+takes JSON-RPC 2.0 requests. Both are off (404) unless ``FEATURE_A2A_ENABLED``
+and the agent-runs API ground (``FEATURE_AGENT_RUNS_API_ENABLED``, chat
+history, agent mode) are on.
+
+Each peer is provisioned by the operator in ``A2A_PEERS_FILE`` with its own
+bearer token (stored only as a SHA-256 hash), and a fixed ATLAS user,
+workspace and model. Nothing in a request -- message fields, metadata,
+tenant -- can choose identity or scope. A peer reaches only tasks it created
+here (or ids the operator granted it explicitly, status-only).
+
+Implemented: SendMessage (new task, or follow-up through ``contextId``),
+GetTask, CancelTask. Not implemented, and not advertised: streaming,
+push notifications, ListTasks, extended card, non-text parts.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import tempfile
+import time
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Optional
+from urllib.parse import urlsplit
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
+
+from atlas.core.agent_runs_paths import A2A_CARD_PATH, A2A_RPC_PATH
+from atlas.routes.a2a_protocol import (
+    PROTOCOL_VERSION,
+    SETTLED_RUN_STATES,
+    TERMINAL_RUN_STATES,
+    ContentTypeError,
+    parse_message,
+    project_task,
+    version_supported,
+)
+
+logger = logging.getLogger(__name__)
+
+MAX_BODY_BYTES = 256 * 1024
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+# JSON-RPC / A2A error codes (spec 5.4).
+INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL = -32600, -32601, -32602, -32603
+PARSE_ERROR = -32700
+TASK_NOT_FOUND, TASK_NOT_CANCELABLE, PUSH_NOT_SUPPORTED = -32001, -32002, -32003
+UNSUPPORTED_OPERATION, CONTENT_TYPE_NOT_SUPPORTED, VERSION_NOT_SUPPORTED = -32004, -32005, -32009
+# Implementation-defined server error: ATLAS refused to admit or continue the run.
+RUN_REFUSED = -32050
+
+_UNSUPPORTED = {
+    "SendStreamingMessage": UNSUPPORTED_OPERATION,
+    "SubscribeToTask": UNSUPPORTED_OPERATION,
+    "ListTasks": UNSUPPORTED_OPERATION,
+    "GetExtendedAgentCard": UNSUPPORTED_OPERATION,
+    "CreateTaskPushNotificationConfig": PUSH_NOT_SUPPORTED,
+    "GetTaskPushNotificationConfig": PUSH_NOT_SUPPORTED,
+    "ListTaskPushNotificationConfigs": PUSH_NOT_SUPPORTED,
+    "DeleteTaskPushNotificationConfig": PUSH_NOT_SUPPORTED,
+}
+
+
+# ---------------------------------------------------------------------------
+# Peers
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Peer:
+    """Operator-provisioned peer: one credential, one fixed ATLAS scope."""
+
+    name: str
+    token_sha256: bytes
+    task_ids: frozenset[str] = frozenset()
+    user: str = ""
+    workspace: str = ""
+    model: str = ""
+    compliance_level: Optional[str] = None
+    allow_approval_pause: bool = False
+
+    @property
+    def can_launch(self) -> bool:
+        return bool(self.user and self.workspace and self.model)
+
+
+def authenticate(authorization: str, peers: tuple[Peer, ...]) -> Peer | None:
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not 32 <= len(token) <= 512:
+        return None
+    if not token.isascii() or any(c.isspace() for c in token):
+        return None
+    digest = hashlib.sha256(token.encode("ascii")).digest()
+    matches = [peer for peer in peers if hmac.compare_digest(peer.token_sha256, digest)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def parse_peers(document: Any) -> tuple[Peer, ...]:
+    """Validate ``{"peers": [...]}``; any defect rejects the whole file."""
+    if not isinstance(document, dict) or not isinstance(document.get("peers"), list):
+        raise ValueError("Expected an object with a 'peers' list")
+    peers, names, digests = [], set(), set()
+    allowed = {"name", "token_sha256", "task_ids", "user", "workspace", "model",
+               "compliance_level", "allow_approval_pause"}
+    for entry in document["peers"]:
+        if not isinstance(entry, dict) or set(entry) - allowed:
+            raise ValueError("Invalid peer entry")
+        name = entry.get("name")
+        digest = str(entry.get("token_sha256", "")).lower()
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name):
+            raise ValueError("Invalid peer name")
+        if not _HEX64.match(digest):
+            raise ValueError(f"Peer {name}: token_sha256 must be 64 hex characters")
+        if name in names or digest in digests:
+            raise ValueError("Peer names and tokens must be unique")
+        task_ids = entry.get("task_ids") or []
+        if not isinstance(task_ids, list) or not all(isinstance(t, str) and t for t in task_ids):
+            raise ValueError(f"Peer {name}: task_ids must be a list of ids")
+        scope = [entry.get(k) or "" for k in ("user", "workspace", "model")]
+        if any(not isinstance(v, str) for v in scope) or (any(scope) and not all(scope)):
+            raise ValueError(f"Peer {name}: user, workspace and model are set together")
+        level = entry.get("compliance_level")
+        if level is not None and not isinstance(level, str):
+            raise ValueError(f"Peer {name}: invalid compliance_level")
+        names.add(name)
+        digests.add(digest)
+        peers.append(Peer(
+            name=name, token_sha256=bytes.fromhex(digest), task_ids=frozenset(task_ids),
+            user=scope[0], workspace=scope[1], model=scope[2], compliance_level=level,
+            allow_approval_pause=bool(entry.get("allow_approval_pause", False)),
+        ))
+    return tuple(peers)
+
+
+_peer_cache: dict[str, tuple[float, tuple[Peer, ...]]] = {}
+
+
+def load_peers(path: Optional[str]) -> tuple[Peer, ...]:
+    """Peers from the configured file, reloaded when it changes."""
+    if not path:
+        raise ValueError("A2A_PEERS_FILE is not set")
+    mtime = os.stat(path).st_mtime
+    cached = _peer_cache.get(path)
+    if cached and cached[0] == mtime:
+        return cached[1]
+    with open(path, encoding="utf-8") as handle:
+        peers = parse_peers(json.load(handle))
+    _peer_cache[path] = (mtime, peers)
+    return peers
+
+
+# ---------------------------------------------------------------------------
+# Grants and context aliases
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class A2AStore:
+    """Which peer created which task, and each peer's context aliases.
+
+    Persisted as JSON (mode 600) when ``path`` is set, so grants survive a
+    restart; process-local otherwise.
+    """
+
+    path: Optional[str] = None
+    tasks: dict[str, dict[str, str]] = field(default_factory=dict)
+    contexts: dict[str, dict[str, str]] = field(default_factory=dict)
+    messages: dict[str, str] = field(default_factory=dict)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    loaded: bool = False
+
+    @staticmethod
+    def _key(*parts: str) -> str:
+        return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()
+
+    def _load(self) -> None:
+        if self.loaded:
+            return
+        self.loaded = True
+        if self.path and os.path.exists(self.path):
+            with open(self.path, encoding="utf-8") as handle:
+                data = json.load(handle)
+            self.tasks = dict(data.get("tasks") or {})
+            self.contexts = dict(data.get("contexts") or {})
+            self.messages = dict(data.get("messages") or {})
+
+    def _save(self) -> None:
+        if not self.path:
+            return
+        directory = os.path.dirname(self.path) or "."
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".a2a-state-")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"tasks": self.tasks, "contexts": self.contexts,
+                           "messages": self.messages}, handle)
+            os.replace(tmp, self.path)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+
+    def task(self, peer: Peer, task_id: str) -> Optional[dict[str, str]]:
+        self._load()
+        grant = self.tasks.get(task_id)
+        return grant if grant and grant.get("peer") == peer.name else None
+
+    def context(self, peer: Peer, alias: str) -> Optional[dict[str, str]]:
+        self._load()
+        return self.contexts.get(self._key(peer.name, alias))
+
+    def message(self, peer: Peer, message_id: str) -> Optional[str]:
+        self._load()
+        return self.messages.get(self._key(peer.name, message_id))
+
+    def record(self, peer: Peer, *, task_id: str, alias: str, conversation_id: str,
+               message_id: str) -> None:
+        self._load()
+        self.tasks[task_id] = {"peer": peer.name, "context": alias}
+        self.contexts[self._key(peer.name, alias)] = {
+            "conversation_id": conversation_id, "latest_task": task_id}
+        self.messages[self._key(peer.name, message_id)] = task_id
+        self._save()
+
+
+_stores: dict[Optional[str], A2AStore] = {}
+
+
+def get_store(path: Optional[str]) -> A2AStore:
+    if path not in _stores:
+        _stores[path] = A2AStore(path=path)
+    return _stores[path]
+
+
+# ---------------------------------------------------------------------------
+# Agent Card
+# ---------------------------------------------------------------------------
+
+
+def agent_card(endpoint: str, version: str, *, allow_http: bool = False,
+               name: str = "ATLAS") -> dict[str, Any]:
+    """Build the card from an explicitly configured endpoint URL.
+
+    HTTPS is required unless the operator allows plain HTTP for an internal
+    network (``A2A_ALLOW_HTTP_URL``).
+    """
+    url = urlsplit(endpoint)
+    schemes = ("https", "http") if allow_http else ("https",)
+    if (url.scheme not in schemes or not url.hostname or url.username is not None
+            or url.password is not None or url.query or url.fragment):
+        raise ValueError("A configured HTTPS endpoint is required")
+    return {
+        "name": name,
+        "description": (
+            "ATLAS agent runs over A2A. Each authenticated peer runs text tasks as "
+            "its operator-assigned ATLAS user, in a fixed workspace and model, and "
+            "receives the final reply as a text artifact."
+        ),
+        "version": version,
+        "supportedInterfaces": [{
+            "url": endpoint, "protocolBinding": "JSONRPC",
+            "protocolVersion": PROTOCOL_VERSION,
+        }],
+        "capabilities": {"streaming": False, "pushNotifications": False,
+                         "extendedAgentCard": False},
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+        "securitySchemes": {"peerBearer": {
+            "httpAuthSecurityScheme": {"scheme": "Bearer"},
+        }},
+        "securityRequirements": [{"schemes": {"peerBearer": {"list": []}}}],
+        "skills": [{
+            "id": "atlas-agent-run", "name": "ATLAS agent run",
+            "description": (
+                "Run a plain-text task as an ATLAS agent and return its final reply. "
+                "Send a later message with the same contextId to continue the "
+                "conversation. Tasks can be polled with GetTask and cancelled."
+            ),
+            "tags": ["agent", "atlas"],
+        }],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+
+
+class RpcError(Exception):
+    def __init__(self, code: int, message: str, data: Any = None):
+        super().__init__(message)
+        self.code, self.message, self.data = code, message, data
+
+
+def rpc_error(request_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
+    error: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        error["data"] = data
+    return {"jsonrpc": "2.0", "id": request_id, "error": error}
+
+
+@dataclass
+class Backend:
+    """The agent-runs operations the dispatcher may call (substitutable in tests)."""
+
+    get_run: Callable[[str], Awaitable[Mapping[str, Any]]]
+    launch: Callable[..., Awaitable[Mapping[str, Any]]]
+    follow_up: Callable[..., Awaitable[Mapping[str, Any]]]
+    cancel: Callable[[str], Awaitable[Mapping[str, Any]]]
+    store: A2AStore
+    blocking_timeout: float = 60.0
+    poll_interval: float = 0.5
+
+
+def _refusal(exc: Exception) -> RpcError:
+    code = getattr(exc, "code", "launch_refused")
+    if code == "run_not_found":
+        return RpcError(TASK_NOT_FOUND, "Task not found")
+    if code == "invalid_request":
+        return RpcError(INVALID_PARAMS, str(exc))
+    if code in ("conversation_busy", "waiting_for_input", "not_continuable"):
+        return RpcError(UNSUPPORTED_OPERATION, str(exc), {"reason": code})
+    return RpcError(RUN_REFUSED, str(exc), {"reason": code})
+
+
+def _idempotency_key(peer: Peer, message_id: str) -> str:
+    return "a2a-" + hashlib.sha256(f"{peer.name}\x00{message_id}".encode()).hexdigest()[:48]
+
+
+async def _read_run(backend: Backend, run_id: str) -> Mapping[str, Any]:
+    try:
+        run = await backend.get_run(run_id)
+    except Exception as exc:  # LaunchRefused and friends
+        raise _refusal(exc) from exc
+    if not run or run.get("run_id") != run_id:
+        raise RpcError(TASK_NOT_FOUND, "Task not found")
+    return run
+
+
+async def _authorized_run(peer: Peer, backend: Backend, task_id: Any):
+    """(run, alias, include_result) for a task this peer may see, else TaskNotFound."""
+    if not isinstance(task_id, str) or not 1 <= len(task_id) <= 200:
+        raise RpcError(INVALID_PARAMS, "Invalid params")
+    grant = backend.store.task(peer, task_id)
+    if grant is None and task_id not in peer.task_ids:
+        raise RpcError(TASK_NOT_FOUND, "Task not found")
+    run = await _read_run(backend, task_id)
+    if grant is not None:
+        if peer.user and run.get("user") and run["user"].lower() != peer.user.lower():
+            raise RpcError(TASK_NOT_FOUND, "Task not found")
+        return run, grant["context"], True
+    # Operator-granted observation: status only, no conversation text.
+    return run, None, False
+
+
+def _project(run: Mapping[str, Any], alias: Optional[str], include_result: bool) -> dict:
+    try:
+        return project_task(
+            {k: run[k] for k in ("run_id", "conversation_id", "status", "updated_at",
+                                 "result", "result_status") if k in run},
+            context_id=alias, include_result=include_result,
+        )
+    except (KeyError, ValueError, TypeError, OverflowError, OSError) as exc:
+        raise RpcError(INTERNAL, "Internal error") from exc
+
+
+async def _get_task(params: Any, peer: Peer, backend: Backend) -> dict:
+    if not isinstance(params, dict) or set(params) - {"id", "historyLength"}:
+        raise RpcError(INVALID_PARAMS, "Invalid params")
+    history = params.get("historyLength", 0)
+    if type(history) is not int or history < 0:
+        raise RpcError(INVALID_PARAMS, "Invalid params")
+    run, alias, include = await _authorized_run(peer, backend, params.get("id"))
+    return _project(run, alias, include)
+
+
+async def _wait_settled(backend: Backend, run: Mapping[str, Any]) -> Mapping[str, Any]:
+    deadline = time.monotonic() + backend.blocking_timeout
+    while run.get("status") not in SETTLED_RUN_STATES and time.monotonic() < deadline:
+        await asyncio.sleep(backend.poll_interval)
+        run = await _read_run(backend, run["run_id"])
+    return run
+
+
+async def _send_message(params: Any, peer: Peer, backend: Backend) -> dict:
+    if not isinstance(params, dict) or set(params) - {"message", "configuration", "metadata"}:
+        raise RpcError(INVALID_PARAMS, "Invalid params")
+    config = params.get("configuration") or {}
+    if not isinstance(config, dict) or set(config) - {
+            "acceptedOutputModes", "historyLength", "returnImmediately",
+            "taskPushNotificationConfig"}:
+        raise RpcError(INVALID_PARAMS, "Invalid configuration")
+    if config.get("taskPushNotificationConfig"):
+        raise RpcError(PUSH_NOT_SUPPORTED, "Push notifications are not supported")
+    modes = config.get("acceptedOutputModes")
+    if modes is not None and (not isinstance(modes, list) or (
+            modes and not {"text/plain", "text/*", "*/*"} & set(modes))):
+        raise RpcError(CONTENT_TYPE_NOT_SUPPORTED, "This agent replies in text/plain only")
+    return_immediately = config.get("returnImmediately", False)
+    if not isinstance(return_immediately, bool):
+        raise RpcError(INVALID_PARAMS, "Invalid configuration")
+    try:
+        msg = parse_message(params.get("message"))
+    except ContentTypeError as exc:
+        raise RpcError(CONTENT_TYPE_NOT_SUPPORTED, str(exc)) from exc
+    except ValueError as exc:
+        raise RpcError(INVALID_PARAMS, str(exc)) from exc
+    if not peer.can_launch:
+        raise RpcError(UNSUPPORTED_OPERATION, "This peer may only observe granted tasks")
+
+    store = backend.store
+    async with store.lock:
+        replay = store.message(peer, msg["message_id"])
+        if replay is not None:
+            run, alias, include = await _authorized_run(peer, backend, replay)
+            return {"task": _project(run, alias, include)}
+        if msg["task_id"] is not None:
+            run, alias, _ = await _authorized_run(peer, backend, msg["task_id"])
+            if alias is None:
+                raise RpcError(TASK_NOT_FOUND, "Task not found")
+            if msg["context_id"] is not None and msg["context_id"] != alias:
+                raise RpcError(INVALID_PARAMS, "contextId does not match the task")
+            if run.get("status") in TERMINAL_RUN_STATES:
+                raise RpcError(UNSUPPORTED_OPERATION,
+                               "Task is in a terminal state; send with its contextId to continue")
+            raise RpcError(UNSUPPORTED_OPERATION,
+                           "ATLAS does not accept messages into a running task")
+        key = _idempotency_key(peer, msg["message_id"])
+        alias = msg["context_id"]
+        existing = store.context(peer, alias) if alias else None
+        try:
+            if existing is not None:
+                handle = await backend.follow_up(
+                    existing["latest_task"], message=msg["text"],
+                    allow_approval_pause=peer.allow_approval_pause, idempotency_key=key)
+            else:
+                alias = alias or str(uuid.uuid4())
+                handle = await backend.launch(
+                    user_email=peer.user, workspace=peer.workspace, model=peer.model,
+                    message=msg["text"], compliance_level=peer.compliance_level,
+                    allow_approval_pause=peer.allow_approval_pause, idempotency_key=key)
+        except RpcError:
+            raise
+        except Exception as exc:
+            raise _refusal(exc) from exc
+        run_id = handle.get("run_id")
+        if not isinstance(run_id, str) or not run_id:
+            raise RpcError(INTERNAL, "Internal error")
+        store.record(peer, task_id=run_id, alias=alias,
+                     conversation_id=str(handle.get("conversation_id") or ""),
+                     message_id=msg["message_id"])
+        logger.info("A2A peer %s started task %s", peer.name, run_id)
+    run = await _read_run(backend, run_id)
+    if not return_immediately:
+        run = await _wait_settled(backend, run)
+    return {"task": _project(run, alias, True)}
+
+
+async def _cancel_task(params: Any, peer: Peer, backend: Backend) -> dict:
+    if not isinstance(params, dict) or set(params) - {"id", "metadata"}:
+        raise RpcError(INVALID_PARAMS, "Invalid params")
+    run, alias, include = await _authorized_run(peer, backend, params.get("id"))
+    if alias is None:
+        # Observation grants never control a task.
+        raise RpcError(TASK_NOT_FOUND, "Task not found")
+    if run.get("status") in TERMINAL_RUN_STATES:
+        raise RpcError(TASK_NOT_CANCELABLE, "Task is not cancelable")
+    try:
+        answer = await backend.cancel(run["run_id"])
+    except Exception as exc:
+        raise _refusal(exc) from exc
+    if not answer.get("ok"):
+        raise RpcError(RUN_REFUSED, answer.get("message") or "Cancel was not confirmed; retry",
+                       {"reason": answer.get("code") or "unavailable"})
+    run = await _read_run(backend, run["run_id"])
+    return _project(run, alias, include)
+
+
+_METHODS = {"GetTask": _get_task, "SendMessage": _send_message, "CancelTask": _cancel_task}
+
+
+async def dispatch(payload: Any, peer: Peer, backend: Backend) -> dict[str, Any]:
+    """Handle one JSON-RPC request after transport authentication."""
+    if not isinstance(payload, dict):
+        return rpc_error(None, INVALID_REQUEST, "Invalid Request")
+    request_id = payload.get("id")
+    if (payload.get("jsonrpc") != "2.0" or "id" not in payload
+            or type(request_id) not in (str, int, type(None))
+            or not isinstance(payload.get("method"), str)):
+        return rpc_error(None, INVALID_REQUEST, "Invalid Request")
+    method = payload["method"]
+    params = payload.get("params")
+    if isinstance(params, dict) and params.get("tenant"):
+        return rpc_error(request_id, INVALID_PARAMS, "Tenant not supported")
+    if isinstance(params, dict):
+        params = {k: v for k, v in params.items() if k != "tenant"}
+    if method in _UNSUPPORTED:
+        return rpc_error(request_id, _UNSUPPORTED[method], f"{method} is not supported")
+    handler = _METHODS.get(method)
+    if handler is None:
+        return rpc_error(request_id, METHOD_NOT_FOUND, "Method not found")
+    try:
+        result = await handler(params, peer, backend)
+    except RpcError as exc:
+        return rpc_error(request_id, exc.code, exc.message, exc.data)
+    except Exception:
+        logger.exception("A2A %s failed", method)
+        return rpc_error(request_id, INTERNAL, "Internal error")
+    return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+
+# ---------------------------------------------------------------------------
+# HTTP
+# ---------------------------------------------------------------------------
+
+
+def get_factory() -> Any:
+    from atlas.routes.agent_run_routes import get_factory as runs_factory
+
+    return runs_factory()
+
+
+def a2a_enabled(settings: Any) -> bool:
+    from atlas.application.chat.runs.external_runs import agent_runs_api_enabled
+
+    return bool(getattr(settings, "feature_a2a_enabled", False)) and agent_runs_api_enabled(settings)
+
+
+def _settings(factory: Any) -> Any:
+    return getattr(factory.get_config_manager(), "app_settings", None)
+
+
+def _json(status: int, body: dict, headers: Optional[dict] = None) -> JSONResponse:
+    return JSONResponse(status_code=status, content=body, headers=headers)
+
+
+def _not_found() -> JSONResponse:
+    return _json(404, {"detail": "Not Found"})
+
+
+def default_backend(factory: Any, settings: Any) -> Backend:
+    from atlas.application.chat.runs.commands import cancel_api_run_addressed
+    from atlas.application.chat.runs.external_runs import (
+        follow_up_api_run,
+        get_api_run_anywhere,
+        launch_api_run,
+    )
+
+    async def launch(**kwargs):
+        return await launch_api_run(factory, **kwargs)
+
+    async def follow_up(run_id, **kwargs):
+        return await follow_up_api_run(factory, run_id, **kwargs)
+
+    timeout = float(getattr(settings, "a2a_blocking_timeout_seconds", 60) or 0)
+    return Backend(
+        get_run=get_api_run_anywhere, launch=launch, follow_up=follow_up,
+        cancel=cancel_api_run_addressed,
+        store=get_store(getattr(settings, "a2a_state_file", None) or None),
+        blocking_timeout=max(0.0, min(timeout, 600.0)),
+    )
+
+
+def get_backend_builder() -> Callable[[Any, Any], Backend]:
+    """A dependency so tests can substitute the agent-runs operations."""
+    return default_backend
+
+
+router = APIRouter(tags=["a2a"])
+
+
+@router.get(A2A_CARD_PATH, include_in_schema=False)
+async def get_agent_card(factory: Any = Depends(get_factory)):
+    settings = _settings(factory)
+    if not a2a_enabled(settings):
+        return _not_found()
+    from atlas.version import VERSION
+
+    try:
+        card = agent_card(
+            getattr(settings, "a2a_public_url", None) or "", VERSION,
+            allow_http=bool(getattr(settings, "a2a_allow_http_url", False)))
+    except ValueError:
+        logger.error("A2A is enabled but A2A_PUBLIC_URL is missing or not allowed")
+        return _json(503, {"detail": "A2A is not configured"})
+    return JSONResponse(card, media_type="application/a2a+json")
+
+
+@router.post(A2A_RPC_PATH, include_in_schema=False)
+async def a2a_rpc(
+    request: Request,
+    factory: Any = Depends(get_factory),
+    build_backend: Callable[[Any, Any], Backend] = Depends(get_backend_builder),
+):
+    settings = _settings(factory)
+    if not a2a_enabled(settings):
+        return _not_found()
+    try:
+        peers = load_peers(getattr(settings, "a2a_peers_file", None))
+    except (OSError, ValueError) as exc:
+        logger.error("A2A peers are not usable: %s", type(exc).__name__)
+        return _json(503, {"detail": "A2A is not configured"})
+    peer = authenticate(request.headers.get("authorization", ""), peers)
+    if peer is None:
+        logger.warning("A2A request with a missing or invalid peer token")
+        return _json(401, {"detail": "A valid bearer token is required."},
+                     {"WWW-Authenticate": "Bearer"})
+    body = await request.body()
+    if len(body) > MAX_BODY_BYTES:
+        return _json(413, {"detail": "Request too large"})
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return _json(200, rpc_error(None, PARSE_ERROR, "Parse error"))
+    version = request.headers.get("a2a-version") or request.query_params.get("A2A-Version")
+    if not version_supported(version):
+        request_id = payload.get("id") if isinstance(payload, dict) else None
+        return _json(200, rpc_error(request_id, VERSION_NOT_SUPPORTED,
+                                    "Only A2A protocol version 1.0 is supported",
+                                    {"supported": [PROTOCOL_VERSION]}))
+    reply = await dispatch(payload, peer, build_backend(factory, settings))
+    return JSONResponse(reply, media_type="application/a2a+json")
