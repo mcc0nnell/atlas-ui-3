@@ -17,6 +17,7 @@ and tool access.
 | `CancelTask` | Implemented |
 | `A2A-Version` header (or query parameter) | Required: `1.0`; anything else (including a missing header, which means 0.3) returns `VersionNotSupportedError` (-32009) |
 | Text parts (`text/plain`) | Implemented; other part types return -32005 |
+| Status message on unfinished or failed tasks | A fixed, generic `ROLE_AGENT` text in `status.message` (for clients that read only that field); run errors are never exposed |
 | Truncated results (`available_truncated`) | Returned as an artifact with `metadata.truncated: true` |
 | Streaming, `SubscribeToTask` | Not implemented; card says `streaming: false`; -32004 |
 | Push notifications | Not implemented; card says `pushNotifications: false`; -32003 |
@@ -61,6 +62,20 @@ Peers file:
   kept as-is and maps to one ATLAS conversation for that peer. The ATLAS
   conversation id is never exposed.
 - A retry with the same `messageId` returns the same task.
+
+Set `A2A_BLOCKING_TIMEOUT_SECONDS` a little below the peer's HTTP timeout, so a
+blocking `SendMessage` returns before the peer gives up. For example, use 280 for a peer that waits 300 seconds.
+
+## Known gaps (follow-ups)
+
+- A2A 0.3 compatibility (`message/send`, `tasks/get` and so on, or a missing `A2A-Version`)
+- Streaming (`SendStreamingMessage`, `SubscribeToTask` over SSE)
+- Push notifications
+- `ListTasks`
+- Task `history` (`historyLength` is accepted, but no history is returned)
+- File and data parts
+- Per-peer rate limits (the global ATLAS rate limiter still applies)
+- A signed or extended Agent Card
 
 ## Security
 

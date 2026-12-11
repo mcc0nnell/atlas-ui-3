@@ -60,6 +60,16 @@ class TestTaskProjection(unittest.TestCase):
         self.assertNotIn("artifacts", project_task(run, include_result=False))
         self.assertEqual(project_task(run, context_id="alias")["contextId"], "alias")
 
+    def test_unfinished_and_failed_tasks_carry_a_generic_status_message(self):
+        for local in ("running", "failed", "waiting_for_input"):
+            with self.subTest(local=local):
+                message = project_task(record(status=local, error="secret detail"))["status"]["message"]
+                self.assertEqual(message["role"], "ROLE_AGENT")
+                self.assertNotIn("secret", message["parts"][0]["text"])
+        self.assertNotIn("message", project_task(record(status="running"), include_result=False)["status"])
+        done = record(status="completed", result_status="available", result="x")
+        self.assertNotIn("message", project_task(done)["status"])
+
     def test_internal_metadata_not_exposed(self):
         task = project_task(record(
             user="private@example.invalid", error="internal detail",

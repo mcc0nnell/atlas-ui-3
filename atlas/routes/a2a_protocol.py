@@ -21,6 +21,12 @@ _STATE = {
 TERMINAL_RUN_STATES = frozenset({"completed", "failed", "cancelled"})
 # SendMessage stops blocking at a terminal or an interrupted state (spec 3.2.2).
 SETTLED_RUN_STATES = TERMINAL_RUN_STATES | {"waiting_for_input"}
+_STATUS_NOTES = {
+    "TASK_STATE_SUBMITTED": "ATLAS accepted the task; poll GetTask with this task id.",
+    "TASK_STATE_WORKING": "ATLAS is still working on the task; poll GetTask with this task id.",
+    "TASK_STATE_INPUT_REQUIRED": "The ATLAS run is waiting for its user to act in ATLAS.",
+    "TASK_STATE_FAILED": "The ATLAS run failed.",
+}
 _RESULT_READY = {"available": False, "available_truncated": True}
 _TEXT_PART_KEYS = {"text", "mediaType", "metadata"}
 _MESSAGE_KEYS = {
@@ -68,6 +74,15 @@ def project_task(
         status["timestamp"] = datetime.fromtimestamp(
             run["updated_at"], tz=timezone.utc
         ).isoformat().replace("+00:00", "Z")
+    note = _STATUS_NOTES.get(state) if include_result else None
+    if note:
+        # Generic, fixed text: clients that read only status.message (no
+        # artifact yet) learn what to do next; no run internals are exposed.
+        status["message"] = {
+            "messageId": str(uuid5(NAMESPACE_URL, f"atlas:run:{run_id}:status:{state}")),
+            "role": "ROLE_AGENT", "contextId": context, "taskId": run_id,
+            "parts": [{"text": note}],
+        }
     task: dict[str, Any] = {"id": run_id, "contextId": context, "status": status}
     result = run.get("result")
     truncated = _RESULT_READY.get(run.get("result_status"))
