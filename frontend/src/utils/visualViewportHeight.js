@@ -1,4 +1,5 @@
 export const APP_VIEWPORT_HEIGHT_VAR = '--app-viewport-height'
+export const APP_VIEWPORT_TOP_VAR = '--app-viewport-top'
 
 // While the page is pinch-zoomed, visualViewport.height reports the magnified
 // region rather than the usable viewport. Sizing the shell from it would
@@ -23,9 +24,19 @@ export const updateAppViewportHeight = () => {
   const root = document.documentElement
   // Skip no-op writes: visualViewport `scroll` fires at frame rate on mobile
   // and each style write invalidates layout for the whole message list.
-  if (root.style.getPropertyValue(APP_VIEWPORT_HEIGHT_VAR) === next) return
+  if (root.style.getPropertyValue(APP_VIEWPORT_HEIGHT_VAR) !== next) {
+    root.style.setProperty(APP_VIEWPORT_HEIGHT_VAR, next)
+  }
 
-  root.style.setProperty(APP_VIEWPORT_HEIGHT_VAR, next)
+  // Safari can pan its visual viewport on input focus without changing height.
+  // Track that offset independently so the mobile shell stays in view.
+  const viewport = window.visualViewport
+  const offset = viewport && !(viewport.scale > ZOOM_THRESHOLD)
+    ? viewport.offsetTop : 0
+  const top = `${Math.round(Number.isFinite(offset) ? Math.max(0, offset) : 0)}px`
+  if (root.style.getPropertyValue(APP_VIEWPORT_TOP_VAR) !== top) {
+    root.style.setProperty(APP_VIEWPORT_TOP_VAR, top)
+  }
 }
 
 export const watchAppViewportHeight = () => {
@@ -59,5 +70,6 @@ export const watchAppViewportHeight = () => {
     // Drop the variable so the `var(..., 100vh)` fallback is reachable again
     // instead of leaving a keyboard-shrunk height frozen on the document.
     document.documentElement.style.removeProperty(APP_VIEWPORT_HEIGHT_VAR)
+    document.documentElement.style.removeProperty(APP_VIEWPORT_TOP_VAR)
   }
 }
