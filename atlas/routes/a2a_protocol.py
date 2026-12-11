@@ -98,11 +98,42 @@ def project_artifact(run: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     return artifact
 
 
+def project_history(
+    run: Mapping[str, Any], *, context_id: str, user_message: Optional[Mapping[str, Any]],
+    length: int,
+) -> list[dict[str, Any]]:
+    """The last ``length`` messages of a task: the peer's own message, then ATLAS's reply.
+
+    ATLAS keeps no per-task transcript for A2A, so this is what the A2A layer
+    recorded (the peer's message text) plus the final reply of a completed run.
+    """
+    run_id = run["run_id"]
+    messages: list[dict[str, Any]] = []
+    if user_message and isinstance(user_message.get("text"), str) and user_message["text"]:
+        messages.append({
+            "messageId": user_message.get("message_id") or str(
+                uuid5(NAMESPACE_URL, f"atlas:run:{run_id}:request")),
+            "role": "ROLE_USER", "contextId": context_id, "taskId": run_id,
+            "parts": [{"text": user_message["text"]}],
+        })
+    artifact = project_artifact(run)
+    if artifact is not None:
+        messages.append({
+            "messageId": str(uuid5(NAMESPACE_URL, f"atlas:run:{run_id}:reply-message")),
+            "role": "ROLE_AGENT", "contextId": context_id, "taskId": run_id,
+            "parts": artifact["parts"],
+        })
+    return messages[-length:] if length > 0 else []
+
+
 def project_task(
     run: Mapping[str, Any],
     *,
     context_id: Optional[str] = None,
     include_result: bool = True,
+    history_length: int = 0,
+    user_message: Optional[Mapping[str, Any]] = None,
+    include_artifacts: bool = True,
 ) -> dict[str, Any]:
     """Translate a previously authorized run; do not expose internal metadata.
 
@@ -119,9 +150,14 @@ def project_task(
         "id": run_id, "contextId": context,
         "status": project_status(run, context_id=context, include_result=include_result),
     }
-    artifact = project_artifact(run) if include_result else None
+    artifact = project_artifact(run) if include_result and include_artifacts else None
     if artifact is not None:
         task["artifacts"] = [artifact]
+    if include_result and history_length > 0:
+        history = project_history(run, context_id=context, user_message=user_message,
+                                  length=history_length)
+        if history:
+            task["history"] = history
     return task
 
 

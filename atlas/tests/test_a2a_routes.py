@@ -394,7 +394,6 @@ async def test_cancel(client_for, runs):
 
 
 @pytest.mark.parametrize("method,code", [
-    ("ListTasks", -32004),
     ("GetExtendedAgentCard", -32004), ("CreateTaskPushNotificationConfig", -32003),
     ("message/send", -32601), ("Nope", -32601),
 ])

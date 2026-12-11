@@ -28,6 +28,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
@@ -61,7 +62,6 @@ UNSUPPORTED_OPERATION, CONTENT_TYPE_NOT_SUPPORTED, VERSION_NOT_SUPPORTED = -3200
 RUN_REFUSED = -32050
 
 _UNSUPPORTED = {
-    "ListTasks": UNSUPPORTED_OPERATION,
     "GetExtendedAgentCard": UNSUPPORTED_OPERATION,
     "CreateTaskPushNotificationConfig": PUSH_NOT_SUPPORTED,
     "GetTaskPushNotificationConfig": PUSH_NOT_SUPPORTED,
@@ -175,6 +175,7 @@ class A2AStore:
     tasks: dict[str, dict[str, str]] = field(default_factory=dict)
     contexts: dict[str, dict[str, str]] = field(default_factory=dict)
     messages: dict[str, str] = field(default_factory=dict)
+    texts: dict[str, dict[str, str]] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     loaded: bool = False
 
@@ -192,6 +193,7 @@ class A2AStore:
             self.tasks = dict(data.get("tasks") or {})
             self.contexts = dict(data.get("contexts") or {})
             self.messages = dict(data.get("messages") or {})
+            self.texts = dict(data.get("texts") or {})
 
     def _save(self) -> None:
         if not self.path:
@@ -203,7 +205,7 @@ class A2AStore:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump({"tasks": self.tasks, "contexts": self.contexts,
-                           "messages": self.messages}, handle)
+                           "messages": self.messages, "texts": self.texts}, handle)
             os.replace(tmp, self.path)
         except BaseException:
             if os.path.exists(tmp):
@@ -223,9 +225,22 @@ class A2AStore:
         self._load()
         return self.messages.get(self._key(peer.name, message_id))
 
-    def record(self, peer: Peer, *, task_id: str, alias: str, conversation_id: str,
-               message_id: str) -> None:
+    def meta(self, task_id: str) -> Optional[dict[str, str]]:
+        """The peer's own message that started the task (kept for task history)."""
         self._load()
+        return self.texts.get(task_id)
+
+    def tasks_of(self, peer: Peer) -> list[tuple[str, dict[str, str]]]:
+        """Tasks this peer created, newest first."""
+        self._load()
+        return [(tid, grant) for tid, grant in reversed(list(self.tasks.items()))
+                if grant.get("peer") == peer.name]
+
+    def record(self, peer: Peer, *, task_id: str, alias: str, conversation_id: str,
+               message_id: str, text: str = "") -> None:
+        self._load()
+        if text:
+            self.texts[task_id] = {"message_id": message_id, "text": text}
         self.tasks[task_id] = {"peer": peer.name, "context": alias}
         self.contexts[self._key(peer.name, alias)] = {
             "conversation_id": conversation_id, "latest_task": task_id}
@@ -365,12 +380,16 @@ async def _authorized_run(peer: Peer, backend: Backend, task_id: Any):
     return run, None, False
 
 
-def _project(run: Mapping[str, Any], alias: Optional[str], include_result: bool) -> dict:
+def _project(run: Mapping[str, Any], alias: Optional[str], include_result: bool, *,
+             history_length: int = 0, backend: Optional[Backend] = None,
+             include_artifacts: bool = True) -> dict:
+    user_message = backend.store.meta(run["run_id"]) if backend and history_length else None
     try:
         return project_task(
             {k: run[k] for k in ("run_id", "conversation_id", "status", "updated_at",
                                  "result", "result_status") if k in run},
-            context_id=alias, include_result=include_result,
+            context_id=alias, include_result=include_result, history_length=history_length,
+            user_message=user_message, include_artifacts=include_artifacts,
         )
     except (KeyError, ValueError, TypeError, OverflowError, OSError) as exc:
         raise RpcError(INTERNAL, "Internal error") from exc
@@ -383,7 +402,7 @@ async def _get_task(params: Any, peer: Peer, backend: Backend) -> dict:
     if type(history) is not int or history < 0:
         raise RpcError(INVALID_PARAMS, "Invalid params")
     run, alias, include = await _authorized_run(peer, backend, params.get("id"))
-    return _project(run, alias, include)
+    return _project(run, alias, include, history_length=history, backend=backend)
 
 
 async def _wait_settled(backend: Backend, run: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -402,6 +421,7 @@ class _Admitted:
     alias: str
     include: bool = True
     return_immediately: bool = False
+    history_length: int = 0
     replay: bool = False
     snapshot: Optional[Mapping[str, Any]] = None  # the launch handle of a new run
 
@@ -421,7 +441,9 @@ async def _admit(params: Any, peer: Peer, backend: Backend) -> _Admitted:
             modes and not {"text/plain", "text/*", "*/*"} & set(modes))):
         raise RpcError(CONTENT_TYPE_NOT_SUPPORTED, "This agent replies in text/plain only")
     return_immediately = config.get("returnImmediately", False)
-    if not isinstance(return_immediately, bool):
+    history_length = config.get("historyLength", 0)
+    if (not isinstance(return_immediately, bool) or type(history_length) is not int
+            or history_length < 0):
         raise RpcError(INVALID_PARAMS, "Invalid configuration")
     try:
         msg = parse_message(params.get("message"))
@@ -437,7 +459,8 @@ async def _admit(params: Any, peer: Peer, backend: Backend) -> _Admitted:
         replay = store.message(peer, msg["message_id"])
         if replay is not None:
             run, alias, include = await _authorized_run(peer, backend, replay)
-            return _Admitted(run["run_id"], alias, include, return_immediately, replay=True)
+            return _Admitted(run["run_id"], alias, include, return_immediately,
+                             history_length, replay=True)
         if msg["task_id"] is not None:
             run, alias, _ = await _authorized_run(peer, backend, msg["task_id"])
             if alias is None:
@@ -472,9 +495,9 @@ async def _admit(params: Any, peer: Peer, backend: Backend) -> _Admitted:
             raise RpcError(INTERNAL, "Internal error")
         store.record(peer, task_id=run_id, alias=alias,
                      conversation_id=str(handle.get("conversation_id") or ""),
-                     message_id=msg["message_id"])
+                     message_id=msg["message_id"], text=msg["text"])
         logger.info("A2A peer %s started task %s", peer.name, run_id)
-    return _Admitted(run_id, alias, True, return_immediately, snapshot=handle)
+    return _Admitted(run_id, alias, True, return_immediately, history_length, snapshot=handle)
 
 
 async def _send_message(params: Any, peer: Peer, backend: Backend) -> dict:
@@ -482,7 +505,8 @@ async def _send_message(params: Any, peer: Peer, backend: Backend) -> dict:
     run = await _read_run(backend, admitted.run_id)
     if not admitted.replay and not admitted.return_immediately:
         run = await _wait_settled(backend, run)
-    return {"task": _project(run, admitted.alias, admitted.include)}
+    return {"task": _project(run, admitted.alias, admitted.include,
+                             history_length=admitted.history_length, backend=backend)}
 
 
 # ---------------------------------------------------------------------------
@@ -585,6 +609,119 @@ async def sse_stream(reply: StreamReply) -> AsyncIterator[bytes]:
         yield sse_frame(rpc_error(reply.request_id, INTERNAL, "Internal error"))
 
 
+# ---------------------------------------------------------------------------
+# ListTasks
+# ---------------------------------------------------------------------------
+
+LIST_DEFAULT_PAGE, LIST_MAX_PAGE, LIST_MAX_SCAN = 50, 100, 500
+_TASK_STATES = frozenset({
+    "TASK_STATE_UNSPECIFIED", "TASK_STATE_SUBMITTED", "TASK_STATE_WORKING",
+    "TASK_STATE_INPUT_REQUIRED", "TASK_STATE_COMPLETED", "TASK_STATE_FAILED",
+    "TASK_STATE_CANCELED", "TASK_STATE_REJECTED", "TASK_STATE_AUTH_REQUIRED",
+})
+
+
+def _page_offset(token: Any) -> int:
+    if token in (None, ""):
+        return 0
+    try:
+        if not isinstance(token, str) or not token.startswith("o"):
+            raise ValueError
+        offset = int(token[1:])
+        if offset < 0 or offset > 10**7:
+            raise ValueError
+        return offset
+    except ValueError:
+        raise RpcError(INVALID_PARAMS, "Invalid pageToken") from None
+
+
+def _parse_timestamp(value: Any) -> float:
+    if not isinstance(value, str):
+        raise RpcError(INVALID_PARAMS, "Invalid statusTimestampAfter")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise RpcError(INVALID_PARAMS, "Invalid statusTimestampAfter") from None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+async def _list_tasks(params: Any, peer: Peer, backend: Backend) -> dict:
+    params = params if params is not None else {}
+    if not isinstance(params, dict) or set(params) - {
+            "contextId", "status", "pageSize", "pageToken", "historyLength",
+            "statusTimestampAfter", "includeArtifacts"}:
+        raise RpcError(INVALID_PARAMS, "Invalid params")
+    context = params.get("contextId") or None
+    if context is not None and not isinstance(context, str):
+        raise RpcError(INVALID_PARAMS, "Invalid contextId")
+    status = params.get("status") or None
+    if status is not None and status not in _TASK_STATES:
+        raise RpcError(INVALID_PARAMS, "Invalid status")
+    if status == "TASK_STATE_UNSPECIFIED":
+        status = None
+    size = params.get("pageSize", LIST_DEFAULT_PAGE)
+    if type(size) is not int or not 1 <= size <= LIST_MAX_PAGE:
+        raise RpcError(INVALID_PARAMS, f"pageSize must be 1-{LIST_MAX_PAGE}")
+    history = params.get("historyLength", 0)
+    if type(history) is not int or history < 0:
+        raise RpcError(INVALID_PARAMS, "Invalid historyLength")
+    artifacts = params.get("includeArtifacts", False)
+    if not isinstance(artifacts, bool):
+        raise RpcError(INVALID_PARAMS, "Invalid includeArtifacts")
+    after = (_parse_timestamp(params["statusTimestampAfter"])
+             if params.get("statusTimestampAfter") else None)
+    offset = _page_offset(params.get("pageToken"))
+
+    # Only tasks this peer created: observation grants are status-only, per task.
+    candidates = [tid for tid, grant in backend.store.tasks_of(peer)
+                  if context is None or grant.get("context") == context]
+    run_filter = status is not None or after is not None
+
+    async def fetch(task_id: str) -> Optional[Mapping[str, Any]]:
+        try:
+            return await _read_run(backend, task_id)
+        except RpcError as exc:
+            if exc.code == TASK_NOT_FOUND:
+                return None  # reaped from the runs layer
+            raise
+
+    def matches(run: Mapping[str, Any]) -> bool:
+        if status is not None and project_status(
+                run, context_id="x", include_result=False)["state"] != status:
+            return False
+        return after is None or (run.get("updated_at") is not None
+                                 and run["updated_at"] > after)
+
+    selected: list[tuple[str, Mapping[str, Any]]] = []
+    next_token = ""
+    if run_filter:
+        found = []
+        for task_id in candidates[:LIST_MAX_SCAN]:
+            run = await fetch(task_id)
+            if run is not None and matches(run):
+                found.append((task_id, run))
+        total = len(found)
+        selected = found[offset:offset + size]
+        if offset + size < total:
+            next_token = f"o{offset + size}"
+    else:
+        total = len(candidates)
+        for task_id in candidates[offset:offset + size]:
+            run = await fetch(task_id)
+            if run is not None:
+                selected.append((task_id, run))
+        if offset + size < total:
+            next_token = f"o{offset + size}"
+    tasks = []
+    for task_id, run in selected:
+        grant = backend.store.tasks[task_id]
+        tasks.append(_project(run, grant["context"], True, history_length=history,
+                              backend=backend, include_artifacts=artifacts))
+    return {"tasks": tasks, "nextPageToken": next_token, "pageSize": size, "totalSize": total}
+
+
 async def _cancel_task(params: Any, peer: Peer, backend: Backend) -> dict:
     if not isinstance(params, dict) or set(params) - {"id", "metadata"}:
         raise RpcError(INVALID_PARAMS, "Invalid params")
@@ -605,7 +742,8 @@ async def _cancel_task(params: Any, peer: Peer, backend: Backend) -> dict:
     return _project(run, alias, include)
 
 
-_METHODS = {"GetTask": _get_task, "SendMessage": _send_message, "CancelTask": _cancel_task}
+_METHODS = {"GetTask": _get_task, "SendMessage": _send_message, "CancelTask": _cancel_task,
+            "ListTasks": _list_tasks}
 
 
 async def dispatch(payload: Any, peer: Peer, backend: Backend) -> dict[str, Any] | StreamReply:
