@@ -6,6 +6,8 @@
 // An older revision is refused: the run owns the counter, and a replica that
 // answers with a stale document must not replace a newer view.
 
+import { resolveAutoApproved } from './toolApproval'
+
 const SLEEP_TOOLS = new Set(['atlas_sleep', 'atlas_agent_sleep'])
 const TERMINAL_TOOL_STATUS = new Set(['completed', 'failed', 'interrupted', 'expired', 'rejected'])
 const TERMINAL_RUN_STATUS = new Set(['completed', 'failed', 'cancelled'])
@@ -54,6 +56,56 @@ export function currentTurnIsSleeping(messages) {
     if (message && message.type === 'tool_call' && message.status === 'sleeping') return true
   }
   return false
+}
+
+// Whether the turn in progress already shows its own progress: a tool row
+// still running (or sleeping) or an approval card still waiting. The
+// marker-only replay seed is redundant then -- a second status indicator
+// beside the row that already says the run is alive. Only rows after the last
+// user message count, for the same reason as currentTurnIsSleeping; an
+// agent-loop answer (`_agentInput`) is part of the running turn, not a new
+// one, so the scan goes past it. An auto-approved card is mounted but hidden (Message.jsx, #762), so it shows
+// nothing and does not count; `settings` feeds the same predicate.
+const ACTIVE_TOOL_STATUS = new Set(['calling', 'in_progress', 'sleeping'])
+
+export function currentTurnHasActiveRow(messages, settings) {
+  const list = Array.isArray(messages) ? messages : []
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const message = list[i]
+    if (!message) continue
+    if (message.role === 'user' && !message._agentInput) return false
+    if (message.type === 'tool_call' && ACTIVE_TOOL_STATUS.has(message.status)) return true
+    if (
+      message.type === 'tool_approval_request'
+      && message.status === 'pending'
+      && !resolveAutoApproved(message, settings)
+    ) return true
+  }
+  return false
+}
+
+// How far the transcript has come, as one number that grows with every step a
+// run takes: each settled row counts, and a tool row counts again once it
+// reaches a terminal status. The marker-only replay seed records this when it
+// is created (useMessages.js); a later, larger value means the view has been
+// reconciled past the snapshot the seed stood for -- a new tool row, a
+// finished one, a narration row (issue #1193).
+//
+// The whole transcript is measured, not the turn in progress: a refresh can
+// deliver a user row and the tool rows after it in one batch, and a count
+// that restarted at that row would read the batch as no progress at all.
+// Open streaming bubbles are not steps. Neither is an approval card: the
+// snapshot reconcile drops a card in the same pass that adds the tool row it
+// was for, and the two must not cancel out.
+export function transcriptProgress(messages) {
+  const list = Array.isArray(messages) ? messages : []
+  let progress = 0
+  for (const message of list) {
+    if (!message || message._streaming || message.type === 'tool_approval_request') continue
+    progress += 1
+    if (message.type === 'tool_call' && TERMINAL_TOOL_STATUS.has(message.status)) progress += 1
+  }
+  return progress
 }
 
 export function isSleepTool(name) {
@@ -134,6 +186,7 @@ function approvalRow(request) {
     arguments: request.arguments || {},
     allow_edit: request.allow_edit !== false,
     admin_required: !!request.admin_required,
+    auto_approvable: request.auto_approvable !== false,
     status: 'pending',
     timestamp: new Date().toISOString(),
   }

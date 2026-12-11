@@ -82,6 +82,7 @@ class AppFactory:
         # (``start_shared_infrastructure``) verifies it before serving.
         app_settings = self.config_manager.app_settings
         self.redis = None
+        self.run_lease_guard = None
         if app_settings.session_repository_type == "redis":
             from atlas.infrastructure.redis import RedisClientManager, RedisSettings
 
@@ -101,6 +102,47 @@ class AppFactory:
             )
 
             set_execution_store(RedisExecutionStore(self.redis))
+            # Cluster-wide run admission (issue #1128): with a shared Redis
+            # every replica claims runs there, so the per-conversation and
+            # per-user caps hold across replicas. Without Redis the registry's
+            # process-local checks are the whole story.
+            from atlas.application.chat.runs.coordination import set_run_coordinator
+            from atlas.infrastructure.redis.run_coordinator import RedisRunCoordinator
+
+            redis_coordinator = RedisRunCoordinator(
+                self.redis, lease_seconds=app_settings.run_lease_seconds
+            )
+            set_run_coordinator(redis_coordinator)
+
+            # Idempotency reservations for the Agent Runs API (#1220): shared,
+            # so one key sent to two replicas launches one run.
+            from atlas.application.chat.runs.idempotency import set_idempotency_store
+            from atlas.infrastructure.redis.idempotency_store import RedisIdempotencyStore
+
+            set_idempotency_store(RedisIdempotencyStore(self.redis))
+
+            # Leases and fencing on top of those claims (#1128): orphan sweep,
+            # interrupted-run state, fence checks. Started with the shared
+            # infrastructure.
+            from atlas.application.chat.runs.leases import RunLeaseGuard
+            from atlas.application.chat.runs.registry import get_run_registry
+            from atlas.infrastructure.redis.run_leases import RedisRunLeases
+
+            self.run_lease_guard = RunLeaseGuard(
+                redis_coordinator, RedisRunLeases(redis_coordinator), get_run_registry()
+            )
+
+            # Run control (issue #1128): stop, steer and approval reach the
+            # replica that owns a run. It reads the coordinator's run records
+            # and keys, and its inbox is named by the coordinator's replica id.
+            from atlas.application.chat.runs.control_bus import (
+                RedisRunControlBus,
+                set_run_control_bus,
+            )
+
+            set_run_control_bus(RedisRunControlBus(self.redis, redis_coordinator))
+
+        self._configure_oidc_session_store(app_settings)
 
         # Outcomes of optional startup steps (issue #992): "ok", "failed" or
         # "disabled" per feature, reported by /api/health. A failure's detail
@@ -113,6 +155,7 @@ class AppFactory:
         self.conversation_repository = None
         self.user_prompt_repository = None
         self.workspace_repository = None
+        self.prompt_library_service = None
         self._init_chat_history()
 
         logger.info("AppFactory initialized")
@@ -132,6 +175,7 @@ class AppFactory:
             from atlas.modules.chat_history import (
                 ConversationRepository,
                 PoolSettings,
+                PromptLibraryRepository,
                 UserPromptRepository,
                 WorkspaceRepository,
                 get_session_factory,
@@ -146,6 +190,31 @@ class AppFactory:
             self.conversation_repository = ConversationRepository(session_factory)
             self.user_prompt_repository = UserPromptRepository(session_factory)
             self.workspace_repository = WorkspaceRepository(session_factory)
+            # Team prompt library (issue #1169): shares the chat-history
+            # database; authorization lives in the service, not the repository.
+            from atlas.modules.prompts.prompt_library_membership import (
+                LocalMembershipCache,
+                RedisMembershipCache,
+            )
+            from atlas.modules.prompts.prompt_library_service import PromptLibraryService
+
+            settings_now = lambda: self.config_manager.app_settings  # noqa: E731
+            self.prompt_library_service = PromptLibraryService(
+                PromptLibraryRepository(session_factory),
+                # Membership answers are shared across replicas through Redis
+                # when it is configured; otherwise each replica keeps a bounded
+                # local table. Either way they expire after the configured TTL.
+                membership_cache=(
+                    RedisMembershipCache(self.redis)
+                    if getattr(self, "redis", None) is not None
+                    else LocalMembershipCache()
+                ),
+                membership_ttl=lambda: settings_now().prompt_library_membership_cache_seconds,
+                limits=lambda: {
+                    "prompts_per_owner": settings_now().prompt_library_max_prompts_per_owner,
+                    "versions_per_prompt": settings_now().prompt_library_max_versions_per_prompt,
+                },
+            )
             self.startup_outcomes["chat_history"] = "ok"
             logger.info("Chat history persistence initialized")
         except Exception as e:  # noqa: BLE001
@@ -171,6 +240,43 @@ class AppFactory:
             return "Chat history failed to initialize"
         return "Chat history is not enabled"
 
+    def _configure_oidc_session_store(self, app_settings) -> None:
+        """Install the OIDC login session store (issue #1292).
+
+        With a shared Redis pool, sessions (encrypted) live there so every
+        replica can authenticate them; otherwise they stay in this process,
+        which is only correct for a single replica. A deployment that asked
+        for the shared store without Redis fails here, at startup.
+        """
+        from atlas.core.oidc.session_repository import (
+            resolve_session_store_type,
+            set_session_repository,
+        )
+
+        self.oidc_session_store_type = resolve_session_store_type(
+            app_settings, redis_available=self.redis is not None
+        )
+        if self.oidc_session_store_type != "redis":
+            set_session_repository(None)
+            if app_settings.feature_oidc_auth_enabled:
+                logger.info(
+                    "OIDC sessions are kept in-process; run a single replica or set "
+                    "SESSION_REPOSITORY_TYPE=redis to share them"
+                )
+            return
+        if not app_settings.oidc_session_secret and not app_settings.oidc_session_encryption_key:
+            # OIDC login is refused at startup without its secret, so there is
+            # nothing to store; keep the in-process store.
+            set_session_repository(None)
+            return
+        from atlas.core.oidc.session_crypto import build_cipher_from_settings
+        from atlas.infrastructure.redis.oidc_session_store import RedisOIDCSessionRepository
+
+        set_session_repository(
+            RedisOIDCSessionRepository(self.redis, build_cipher_from_settings(app_settings))
+        )
+        logger.info("OIDC sessions are shared through Redis (encrypted)")
+
     async def initialize(self) -> None:
         """Initialize async resources (MCP clients, tool discovery) for headless use."""
         try:
@@ -185,18 +291,45 @@ class AppFactory:
         """Verify shared services before the app takes traffic. Raises on failure."""
         if self.redis is not None:
             await self.redis.start()
+        self.start_run_lease_guard()
+
+    def start_run_lease_guard(self) -> None:
+        """Install and start the lease guard (fencing, orphan sweep) on the
+        running loop, wherever this factory's Redis coordinator holds claims:
+        the API server and a headless ``AtlasClient`` alike. Idempotent."""
+        guard = getattr(self, "run_lease_guard", None)
+        if guard is not None:
+            from atlas.application.chat.runs.leases import set_lease_guard
+
+            set_lease_guard(guard)
+            guard.start()
+
+    async def stop_run_lease_guard(self) -> None:
+        guard = getattr(self, "run_lease_guard", None)
+        if guard is not None:
+            from atlas.application.chat.runs.leases import get_lease_guard, set_lease_guard
+
+            await guard.stop()
+            if get_lease_guard() is guard:
+                set_lease_guard(None)
 
     async def stop_shared_infrastructure(self) -> None:
         """Release shared connection pools on shutdown."""
+        await self.stop_run_lease_guard()
         if self.redis is not None:
+            from atlas.application.chat.runs.control_bus import get_run_control_bus
+
+            bus = get_run_control_bus()
+            if bus is not None:
+                await bus.stop()
             await self.redis.close()
 
-    async def session_store_health(self) -> Dict[str, Any]:
-        """Health of the session store, for ``/api/health``."""
+    async def session_store_health(self, timeout: float = 1.0) -> Dict[str, Any]:
+        """Health of the session store, for ``/api/health``; the ping is bounded by ``timeout``."""
         backend = self.config_manager.app_settings.session_repository_type
         report: Dict[str, Any] = {"backend": backend}
         if self.redis is not None:
-            report.update(await self.redis.health())
+            report.update(await self.redis.health(timeout=timeout))
             stats = getattr(self.session_repository, "stats", None)
             if callable(stats):
                 report.update(stats())
@@ -215,6 +348,7 @@ class AppFactory:
             file_manager=self.file_manager,
             session_repository=self.session_repository,
             conversation_repository=self.conversation_repository,
+            prompt_library_service=self._prompt_library_for_chat(),
         )
 
     def create_headless_chat_service(
@@ -230,7 +364,18 @@ class AppFactory:
             session_repository=self.session_repository,
             event_publisher=event_publisher,
             conversation_repository=self.conversation_repository,
+            prompt_library_service=self._prompt_library_for_chat(),
         )
+
+    def _prompt_library_for_chat(self):
+        """The library service for chat turns, or None when the feature is off.
+
+        Read when each chat service is built, so the same flag that hides the
+        /api/prompts routes also makes a library reference on a turn fail closed.
+        """
+        if not self.config_manager.app_settings.prompt_library_effective:
+            return None
+        return self.prompt_library_service
 
     # Accessors
     def get_config_manager(self) -> ConfigManager:  # noqa: D401

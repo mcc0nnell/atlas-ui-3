@@ -1,6 +1,6 @@
 # Chat History Persistence
 
-Last updated: 2026-10-27
+Last updated: 2026-11-09
 
 ## Overview
 
@@ -131,9 +131,13 @@ Atlas pool stays enabled, the psycopg driver can still auto-prepare
 statements: use PgBouncer 1.21 or later (`max_prepared_statements` set) or
 `session` mode.
 
-Run schema migrations once per deployment, before any replica starts (for
-example a Kubernetes Job or init step that runs `alembic upgrade head`), not
-from every replica. Atlas also runs `create_all` at startup, which creates only
+Run schema migrations once per deployment, before any replica serves, not
+by racing `create_all` from every replica. The container image ships
+`alembic.ini`, `alembic/` and the `alembic` CLI, and
+`python -m atlas.modules.chat_history.schema_migration` runs
+`alembic upgrade head` under a PostgreSQL advisory lock, so it is safe as an
+init container of every pod: one applies a pending migration, the rest wait
+and find nothing to do ([Kubernetes staging](kubernetes-staging.md)). Atlas also runs `create_all` at startup, which creates only
 missing tables, so after the migration it changes nothing. The reverse order
 breaks: on a database whose tables were first created by an Atlas startup,
 `alembic upgrade head` fails with `DuplicateTable`; run `alembic stamp head`
@@ -264,6 +268,14 @@ Four tables are created:
 | `tags` | User-defined tags for organizing conversations |
 | `conversation_tags` | Many-to-many junction between conversations and tags |
 
+The team prompt library (issue #1169, migration `004`) adds four more tables:
+`prompt_library_prompts` (entries and their drafts), `prompt_library_versions`
+(immutable published versions, unique on prompt and version number),
+`prompt_library_grants` (group and user sharing, one row per grantee) and
+`prompt_library_audit_events` (governance events, no prompt text). The
+migration is additive; existing tables, including `user_prompts`, are not
+changed. See [Team Prompt Library](../user-guide/team-prompt-library/README.md).
+
 **DuckDB compatibility note**: No database-level foreign key constraints are used because DuckDB does not support CASCADE or UPDATE on FK-constrained tables. Referential integrity is enforced in the application layer.
 
 ## Alembic Migrations
@@ -381,7 +393,10 @@ without creating a server record.
 ## Frontend
 
 The sidebar shows:
-- **Conversation list** with title, preview, timestamp, message count, and tags
+- **Conversation list** with title, preview, timestamp, message count, and tags.
+  A conversation launched by the
+  [Agent Runs REST API](agent-runs-api.md#how-the-user-sees-an-api-conversation)
+  carries an **AUTO** tag before its title
 - **Search bar** for filtering by title or content
 - **Tag filter** buttons for quick filtering
 - **Load more** at the bottom of the list, which appends the next page of
@@ -420,8 +435,8 @@ Each `tool_call` row is stored with its detail in the message `metadata_json`
 column (tool name, server, arguments, result, status) and is **excluded from the
 LLM context** on a subsequent turn — these rows exist purely to re-render the
 transcript and are never replayed to the model. They are also included in the
-plain-text chat export. The canvas tool is intentionally not recorded
-as a transcript row (it renders into the canvas panel). This applies to both
+plain-text chat export. The canvas tool is still not a transcript row (it
+renders into the canvas panel; see below). This applies to both
 regular (tools-mode) chat and agent-mode runs: the agentic loop records the
 same `tool_start`/`tool_complete`/`tool_error` events its tool calls stream to
 the UI and flushes them into history after each agent step (always before the
@@ -436,6 +451,54 @@ the persisted arguments/result (for example a base64 file upload sent as a tool
 input, or a very large tool output) are truncated with a `…[truncated N chars]`
 marker before being written to `metadata_json`. The live UI event the user sees
 is unaffected — only the stored copy is capped.
+
+### Canvas documents
+
+The canvas tool writes into the canvas panel rather than the transcript, and
+the chat view does not show a tool-call bubble for it. The text itself is
+saved with the conversation as a display-only `canvas_artifact` row. That
+row stores the exact document: the large tool input/output cap above does
+not apply. Reloading or reopening the conversation restores every stored
+canvas document into the canvas history (issue #1297) and shows the newest
+one; the user pages back to earlier ones with the canvas header's
+previous/next control.
+
+The row is not replayed to the model as its own turn. The exact text is
+folded into the later request, on the assistant reply that followed the
+write, so a follow-up can quote the original instead of rewriting it. When
+context compaction covers the row, older canvas writes may be summarized
+with the turns they belong to; the newest canvas stays in the request
+because the panel still shows it. The panel restores the exact newest text
+from the stored row, including after compaction.
+
+If the user edits the canvas text before the tool runs, the stored document
+is that edited text. The same flush that records other tools writes the
+canvas row, before the closing assistant message, in both tools-mode chat
+and agent-mode runs. A
+turn that is stopped before that flush has not saved the in-progress canvas
+yet, matching other tools. When several writes finish in a different order
+from the order they started, the saved order follows the order the panel
+showed them. A tracked run stamps each write with its invocation id, so a
+provider tool-call id reused on a later step stays a separate document.
+
+Only text that reached the panel is stored. A canvas call that is denied,
+blocked by a hook, or fails leaves no row, so it cannot replace the
+document the user saw. Canvas updates that other tools send while they run
+are shown in the panel but are not saved as canvas documents. A reconnect
+or a joined tab adds a stored document to the canvas history only when this
+tab does not hold it yet, so reconnecting never duplicates an entry and a
+file view the user switched to stays on screen.
+
+Tool files (images, PDFs, HTML, plots), inline progress previews and injected
+custom UI also appear in the canvas history while the conversation is open,
+and switching to another conversation and back in the same tab keeps them.
+They are not separate stored rows: after a full page reload only the canvas
+documents come back into the history. Generated files stay available in the
+file library and on their tool-call rows.
+
+A browser-local save does not write the conversation on the server. The live
+canvas frames also append a hidden `canvas_artifact` message, and that
+message is what IndexedDB reloads into the panel.
 
 ## User Isolation
 

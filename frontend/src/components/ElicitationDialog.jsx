@@ -16,6 +16,7 @@ const ElicitationDialog = ({ elicitation }) => {
   const { sendMessage, setPendingElicitation } = useChat()
   const [formData, setFormData] = useState({})
   const [isValid, setIsValid] = useState(false)
+  const [sendFailed, setSendFailed] = useState(false)
   const dialogRef = useRef(null)
   // The prompt claims to be modal (aria-modal), so it must own focus: it
   // pulls focus in on mount, traps Tab while up, and stands down as the
@@ -48,6 +49,7 @@ const ElicitationDialog = ({ elicitation }) => {
       }
     })
     setFormData(initialData)
+    setSendFailed(false)
   }, [elicitation_id])
 
   // Validate form data
@@ -70,6 +72,25 @@ const ElicitationDialog = ({ elicitation }) => {
     }))
   }
 
+  // Close the dialog only when the answer reached the server. A dropped
+  // answer would leave the tool waiting out its timeout while the prompt is
+  // gone, so on failure the prompt stays up and says so. Cancel is the way out
+  // of a long outage: it always dismisses, and the tool times out on its own.
+  const respond = (action, data, { dismissAnyway = false } = {}) => {
+    const sent = sendMessage({
+      type: 'elicitation_response',
+      elicitation_id,
+      action,
+      data
+    })
+    if (sent !== true && !dismissAnyway) {
+      setSendFailed(true)
+      return
+    }
+    setSendFailed(false)
+    setPendingElicitation(null)
+  }
+
   const handleAccept = () => {
     // Prepare response data based on schema type
     let responseData
@@ -84,39 +105,15 @@ const ElicitationDialog = ({ elicitation }) => {
       responseData = { ...formData }
     }
 
-    sendMessage({
-      type: 'elicitation_response',
-      elicitation_id,
-      action: 'accept',
-      data: responseData
-    })
-
-    // Close the dialog
-    setPendingElicitation(null)
+    respond('accept', responseData)
   }
 
   const handleDecline = () => {
-    sendMessage({
-      type: 'elicitation_response',
-      elicitation_id,
-      action: 'decline',
-      data: null
-    })
-
-    // Close the dialog
-    setPendingElicitation(null)
+    respond('decline', null)
   }
 
   const handleCancel = () => {
-    sendMessage({
-      type: 'elicitation_response',
-      elicitation_id,
-      action: 'cancel',
-      data: null
-    })
-
-    // Close the dialog
-    setPendingElicitation(null)
+    respond('cancel', null, { dismissAnyway: true })
   }
 
   return (
@@ -164,6 +161,12 @@ const ElicitationDialog = ({ elicitation }) => {
           )}
         </div>
 
+        {sendFailed && (
+          <p role="alert" className="px-6 pb-4 text-sm atlas-fg-danger">
+            Your answer was not sent because the connection is down. Try again once it is back.
+          </p>
+        )}
+
         {/* Actions */}
         <div className="flex flex-row-reverse items-center justify-start gap-3 p-6 border-t border-gray-700 bg-gray-750">
           <button
@@ -172,8 +175,8 @@ const ElicitationDialog = ({ elicitation }) => {
             disabled={!isValid && fields.length > 0}
             className={`px-4 py-2 rounded-md transition-colors flex items-center gap-2 ${
               isValid || fields.length === 0
-                ? 'bg-green-600 hover:bg-green-500 text-white'
-                : 'bg-gray-600 text-gray-400 cursor-not-allowed'
+                ? 'bg-green-700 hover:bg-green-800 text-white'
+                : 'bg-gray-600 cursor-not-allowed text-gray-50'
             }`}
           >
             <Check size={16} />
@@ -181,7 +184,7 @@ const ElicitationDialog = ({ elicitation }) => {
           </button>
           <button
             onClick={handleDecline}
-            className="px-4 py-2 rounded-md bg-yellow-600 hover:bg-yellow-500 text-white transition-colors flex items-center gap-2"
+            className="px-4 py-2 rounded-md bg-yellow-600 hover:bg-yellow-500 transition-colors flex items-center gap-2 text-black"
           >
             <Ban size={16} />
             Decline
@@ -258,7 +261,7 @@ const FormField = ({ field, value, onChange }) => {
               type="checkbox"
               checked={value || false}
               onChange={(e) => onChange(e.target.checked)}
-              className="w-5 h-5 rounded bg-gray-700 border-gray-600 text-blue-600 focus:ring-2 focus:ring-blue-500"
+              className="w-5 h-5 rounded bg-gray-700 border-gray-600 atlas-fg-info focus:ring-2 focus:ring-blue-500"
             />
             <span className="text-gray-300">
               {description || `Enable ${name}`}
@@ -299,7 +302,7 @@ const FormField = ({ field, value, onChange }) => {
     <div>
       <label className="block text-sm font-medium text-gray-300 mb-2">
         {formatFieldName(name)}
-        {required && <span className="text-red-500 ml-1">*</span>}
+        {required && <span className="atlas-fg-danger ml-1">*</span>}
       </label>
       {description && type !== 'boolean' && (
         <p className="text-xs text-gray-400 mb-2">{description}</p>

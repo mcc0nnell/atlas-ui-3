@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.core.metrics_logger import log_metric
+from atlas.core.oidc.session_repository import OIDCSessionStoreUnavailable
 from atlas.core.user_identity import normalize_user_email
 from atlas.domain.chat.citation_register import (
     CITATION_REGISTER_KEY,
@@ -31,6 +32,7 @@ from atlas.modules.mcp_tools.atlas_server import (
     LAUNCH_TOOL_NAME,
     RESULT_TOOL_NAME,
     SEARCH_TOOL_NAME,
+    is_deprecated_tool_alias,
     launch_tool_enabled,
     normalize_tool_name,
     search_kwargs_for,
@@ -240,6 +242,14 @@ def _client():
     """
     from atlas.modules.mcp_tools import client
     return client
+
+
+async def _ensure_current_run_may_act() -> None:
+    """Fencing (#1128) right before each request to the server: client and
+    session setup await, and the run's lease may lapse meanwhile."""
+    from atlas.application.chat.runs.leases import ensure_current_run_may_act
+
+    await ensure_current_run_may_act()
 
 
 class ExecutionMixin:
@@ -716,6 +726,7 @@ class ExecutionMixin:
                 # Fallback: no conversation context, use per-call session
                 # Can't use task mode without a persistent session
                 async with client:
+                    await _ensure_current_run_may_act()  # connecting awaited
                     result = await asyncio.wait_for(
                         client.call_tool(tool_name, arguments, **kwargs),
                         timeout=call_timeout,
@@ -734,6 +745,7 @@ class ExecutionMixin:
             tool_task = None
             if use_tasks:
                 try:
+                    await _ensure_current_run_may_act()  # session acquire awaited
                     tool_task = await active_client.call_tool(tool_name, arguments, task=True, **kwargs)
                 except Exception as task_exc:
                     if _is_task_forbidden_error(task_exc):
@@ -820,6 +832,7 @@ class ExecutionMixin:
                         raise
 
             if not use_tasks:
+                await _ensure_current_run_may_act()
                 result = await asyncio.wait_for(
                     active_client.call_tool(tool_name, arguments, **kwargs),
                     timeout=call_timeout,
@@ -951,6 +964,15 @@ class ExecutionMixin:
         # tool selections and non-UI clients; resolve them to the consolidated
         # ``atlas`` tools before dispatch.
         resolved_name = normalize_tool_name(tool_call.name)
+        if is_deprecated_tool_alias(tool_call.name):
+            # Still runs (#1141): agents, saved prompts and API clients written
+            # against the old subagent tool names must not break. Logged so an
+            # operator can see who still depends on a name before it is retired.
+            logger.info(
+                "Deprecated tool name %s called; running it as %s",
+                sanitize_for_logging(tool_call.name),
+                resolved_name,
+            )
         # Handle canvas pseudo-tool
         if resolved_name == CANVAS_TOOL_NAME:
             # Canvas tool just returns the content - it's handled by frontend
@@ -1030,7 +1052,7 @@ class ExecutionMixin:
                 )
             return await execute_launch_tool(tool_call, context)
         if resolved_name == FOLLOW_UP_TOOL_NAME:
-            # Gated like atlas_launch: a follow-up starts a run, so it needs
+            # Gated like atlas_launch_subagent: a follow-up starts a run, so it needs
             # exactly the ground a launch does.
             from atlas.application.chat.runs.follow_up import execute_follow_up_tool
 
@@ -1185,6 +1207,12 @@ class ExecutionMixin:
                 except Exception:
                     logger.debug("Progress handler forwarding failed", exc_info=True)
 
+            # Fencing (#1128), at the dispatch boundary: authorization above
+            # awaited, and the run's lease may have lapsed meanwhile. Raises
+            # CancelledError for a run this replica no longer owns.
+            from atlas.application.chat.runs.leases import ensure_current_run_may_act
+
+            await ensure_current_run_may_act()
             if update_cb is not None:
                 async with self._use_log_callback(_tool_log_callback):
                     async with self._use_elicitation_context(server_name, tool_call, update_cb, user_email or ""):
@@ -1238,6 +1266,25 @@ class ExecutionMixin:
             )
             log_metric("tool_error", user_email, tool_name=actual_tool_name)
             raise
+        except OIDCSessionStoreUnavailable:
+            # The shared sign-in store is down: a temporary condition, not a
+            # missing or revoked credential, so no auth_required prompt.
+            logger.warning(
+                "Tool '%s' on server '%s' deferred: the sign-in store is unavailable",
+                sanitize_for_logging(tool_call.name),
+                sanitize_for_logging(server_name),
+            )
+            log_metric("tool_error", user_email, tool_name=actual_tool_name)
+            message = (
+                f"Server '{server_name}' is temporarily unavailable: sign-in could not"
+                " be checked. Please retry."
+            )
+            return ToolResult(
+                tool_call_id=tool_call.id,
+                content=message,
+                success=False,
+                error=message,
+            )
         except Exception as e:
             logger.error(f"Error executing tool {tool_call.name}: {e}")
 

@@ -12,12 +12,13 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from .infra import SharedInfra
-from .replica import MockLLM, Replica, free_port, replica_env, write_config
+from .replica import ADMIN_USER, MockLLM, Replica, free_port, replica_env, write_config
 from .side_effect_keys import log_name, read_records
 
 TERMINAL = ("completed", "failed", "cancelled")
 WORKSPACE = "Multireplica harness"
 RUN_CAP = 5  # MAX_CONCURRENT_RUNS_PER_USER on every replica (replica_env)
+LEASE_TTL = 6.0  # RUN_LEASE_SECONDS on every replica (replica_env)
 
 
 class GapNotClosed(AssertionError):
@@ -178,10 +179,59 @@ class Cluster:
             time.sleep(0.2)
         raise AssertionError(f"run {run_id} never reached {wanted!r} on {replica.name}: {body}")
 
+    def health(self, replica: Replica) -> Dict[str, Any]:
+        status, body = self.call(replica, "GET", "/api/health", timeout=10)
+        assert status == 200 and isinstance(body, dict), (status, body)
+        return body
+
+    def coordination(self, replica: Replica, *, include_terminal: bool = False) -> Dict[str, Any]:
+        """``GET /admin/coordination`` on ``replica`` (issue #1129)."""
+        # refresh: tests poll for state changes and must not read a cached probe.
+        path = "/admin/coordination?refresh=true" + ("&include_terminal=true" if include_terminal else "")
+        status, body = self.call(replica, "GET", path, user=ADMIN_USER, timeout=10)
+        assert status == 200 and isinstance(body, dict), (status, body)
+        return body
+
     def conversation_ids(self, replica: Replica, user: str) -> List[str]:
         status, body = self.call(replica, "GET", "/api/conversations", user=user)
         assert status == 200, (status, body)
         return [c["id"] for c in body["conversations"]]
+
+    # -- shared coordination state (read-only) -----------------------------------
+
+    def redis_json(self, *parts: str) -> Optional[Dict[str, Any]]:
+        """A JSON document the replicas keep in the shared Redis, or None."""
+        import redis
+
+        client = redis.Redis.from_url(self.infra.redis_url)
+        try:
+            raw = client.get(":".join((self.infra.redis_key_prefix, *parts)))
+        finally:
+            client.close()
+        return json.loads(raw) if raw else None
+
+    def run_record(self, run_id: str) -> Optional[Dict[str, Any]]:
+        """The shared run record (``<prefix>:run:<id>``, a hash; see
+        docs/developer/run-coordination.md), decoded: ``generation`` as an
+        int, ``interrupted`` as a bool, an empty ``owner`` as None."""
+        import redis
+
+        client = redis.Redis.from_url(self.infra.redis_url)
+        try:
+            raw = client.hgetall(":".join((self.infra.redis_key_prefix, "run", run_id)))
+        finally:
+            client.close()
+        if not raw:
+            return None
+        record = {k.decode(): v.decode() for k, v in raw.items()}
+        record["generation"] = int(record.get("generation") or 0)
+        record["interrupted"] = record.get("interrupted") == "1"
+        record["owner"] = record.get("owner") or None
+        return record
+
+    def execution_doc(self, user: str, conversation_id: str) -> Optional[Dict[str, Any]]:
+        """The conversation's execution projection (issue #1122)."""
+        return self.redis_json("exec", user, conversation_id)
 
     # -- side-effect accounting -------------------------------------------------
 

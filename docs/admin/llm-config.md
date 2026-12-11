@@ -1,6 +1,6 @@
 # LLM Configuration
 
-Last updated: 2026-10-14
+Last updated: 2026-11-25
 
 The `llmconfig.yml` file is where you define all the Large Language Models that the application can use. The application uses the `LiteLLM` library, which allows it to connect to a wide variety of LLM providers.
 
@@ -67,6 +67,58 @@ retried using `LLM_MAX_RETRIES` (default: 5 retries after the first attempt) and
 If the budget is exhausted, the client receives an error instead of an empty
 successful response. Tool-only responses are valid, and failures after text
 has reached the client are never retried to avoid duplicating partial output.
+
+## Streaming Token Usage Reporting
+
+For a **static model** configured under `models:`, opt in to requesting
+provider-reported token usage during streaming completions only when that
+endpoint supports OpenAI-compatible `stream_options.include_usage`:
+
+```yaml
+models:
+  usage-capable-gateway:
+    model_name: openai/usage-capable-model
+    model_url: https://gateway.example.org/v1
+    api_key: "${MODEL_GATEWAY_API_KEY}"
+    request_stream_usage: true
+```
+
+The default is `false`. When enabled, Atlas asks LiteLLM to send
+`stream_options: {include_usage: true}` in both plain and tool-enabled
+streaming calls. This does not affect non-streaming requests. Enterprise
+LiteLLM gateway models can also opt in through `model_defaults` or an
+allowlist model entry; an entry overrides the gateway default.
+
+Some compatible servers return a final usage-only chunk; others may repeat
+*cumulative* counts in more than one chunk, or split prompt and completion
+counts across chunks. Atlas retains the **maximum observed prompt and
+completion counts independently** and records them **once per provider
+attempt**, avoiding double counting and preserving available counts for
+empty, failed, retried, or interrupted streams. These are best-effort
+provider-reported observations, not confirmed billing totals. If an opted-in
+endpoint returns no usage metadata, Atlas logs a warning naming the model;
+token counts may still be missing. If the provider explicitly rejects
+`stream_options.include_usage`, Atlas reports that the
+`request_stream_usage` flag is incompatible with that endpoint rather than
+suggesting that the user start a new conversation.
+
+For an offline, reproducible check that loads a real `llmconfig.yml` and
+sends streaming requests through the LiteLLM HTTP client to a local fake
+OpenAI-compatible provider (no paid API or credentials), run:
+
+```bash
+python scripts/verify_stream_usage_e2e.py
+```
+
+The script verifies both explicit opt-in and the unchanged default-off
+behavior at the HTTP request boundary. Check provider compatibility before
+enabling the flag in production.
+
+**Usage reports are observability data, not an authorization boundary.**
+Do not use these post-response counters to enforce prepaid spending limits,
+tenant quotas, or billing. For those purposes the upstream gateway must
+authorize and bound requests before dispatch and reconcile charges using
+trusted server-side evidence, including error and interrupted-stream cases.
 
 ## Environment Variable Expansion in LLM Configs
 
@@ -140,6 +192,21 @@ When models live behind an enterprise LiteLLM proxy organized by team, add a
 their LiteLLM teams, then one of that team's models, and every request carries
 the team in `x-litellm-team-id`. See
 [Enterprise LiteLLM Team Gateways](litellm-team-gateways.md).
+
+## Picker Order and Default Model
+
+Two top-level keys shape the model picker:
+
+```yaml
+model_picker_order: gateways_first   # LiteLLM gateways above static models; default models_first
+default_model: "gpt-4.1"             # a static model name or <gateway>::<team_id>::<model_id>
+```
+
+`default_model` is the model a user with no saved pick starts on; unset, it is
+the first static model (the order of `models` in this file). Gateways may also
+set `default_team` and `default_model`. See
+[Defaults and picker order](litellm-team-gateways.md#defaults-and-picker-order)
+for the full resolution order and fallbacks.
 
 ## Per-User API Keys (2026-02-08)
 
@@ -280,11 +347,9 @@ name:
    and refuse key uploads for them, so a user cannot register a key against a
    model they may not use.
 
-MCP server-initiated LLM sampling is not supported: it has been removed so an
-MCP server can never choose and invoke a model outside the requesting user's
-per-model authorization. MCP prompts and resources are authorized through the
-same central policy as tools (server groups, active data classification, and the
-per-model ACL when a model is involved).
+MCP prompts and resources are authorized through the same central policy as
+tools (server groups, active data classification, and the per-model ACL when a
+model is involved).
 
 ## Configuration Fields Explained
 
@@ -416,6 +481,19 @@ reasoning_effort to 'none'.
 So a GPT-5.6 entry with `supports_tools: true` and no `reasoning_effort` is unusable in agent mode: the request is rejected before any generation. The same setting also makes these models accept the non-default `temperature` ATLAS always sends, which they otherwise reject on its own. Adding `reasoning_effort: "none"` turns reasoning off for that model — a deliberate trade, and worth saying so in the model's `model_card`, since users pick models from that text.
 
 The alternative the error text offers, routing tool calls to `/v1/responses`, is not a drop-in for ATLAS today: that endpoint rejects the unconditional `temperature` these callers send.
+
+### Reasoning round-trip within a tool-using turn
+
+Some reasoning models, or the providers serving them, require the reasoning the model produced alongside a tool call to be sent back on the next request of the same turn. Without it they reject the follow-up call after the tool runs:
+
+```
+The assistant turn at messages[2] is missing its reasoning. ... Send it back in
+'reasoning_content', or set allow_missing_thinking=true to skip this check.
+```
+
+ATLAS handles this automatically for every model; there is nothing to configure (issue #1230). When an LLM response carries reasoning, on the streaming or the non-streaming path, ATLAS attaches it to the assistant tool-call message it adds to the request for the rest of that turn, in agent mode and in standard tools mode. Three shapes are carried back unchanged: `reasoning_content` (plain reasoning text, which LiteLLM also uses for providers that return `reasoning`), OpenRouter's `reasoning_details`, and LiteLLM's signed `thinking_blocks` (Anthropic extended thinking, Gemini thought signatures). A model that returns no reasoning gets exactly the request it got before.
+
+The reasoning is model-internal working state and stays inside the turn. It is not saved to conversation history, not shown in the UI, not written to logs, diagnostics or telemetry spans, and stripped from fine-tune capture. `PreLlmCall` hooks receive the messages without it, since a hook may forward its envelope to an external policy service; when a hook rewrites the messages, ATLAS puts each tool-call message's reasoning back, matched by tool-call id, so the rewrite does not bring back the provider's 400. Later turns do not need it: an earlier turn's tool-call messages are display-only history rows that are never replayed to the model, so every request a later turn sends contains only the assistant tool-call messages of that turn.
 
 ## Vision Image Support (2026-03-23)
 

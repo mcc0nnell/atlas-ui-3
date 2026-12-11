@@ -12,7 +12,8 @@ import {
   renderReferencesSection,
 } from '../utils/ragCitations'
 import { processMessageContent } from '../utils/messageContent'
-import { copyCodeBlock, copyMessageContent } from '../utils/clipboard'
+import { copyMessageContent } from '../utils/clipboard'
+import { useCodeBlockCopy } from '../hooks/useCodeBlockCopy'
 import {
   filterArgumentsForDisplay,
   processToolResult,
@@ -22,7 +23,11 @@ import { resolveAutoApproved } from '../utils/toolApproval'
 import { useIsPrinting } from '../hooks/useIsPrinting'
 import ToolApprovalMessage from './ToolApprovalMessage'
 import ToolElapsedTime from './ToolElapsedTime'
+import ToolNameLabel from './ToolNameLabel'
 import ContextCheckpointRow from './ContextCheckpointRow'
+import TeamPromptRecovery from './TeamPromptRecovery'
+import ReadAloudButton from './ReadAloudButton'
+import { MESSAGE_ACTION_BUTTON, USER_MESSAGE_ACTION_BUTTON, HOVER_REVEAL } from '../utils/messageActionStyles'
 
 // Feature flag: Perplexity-style inline citations & references for RAG.
 // Off by default; enable at Vite build time with VITE_FEATURE_RAG_CITATIONS=true.
@@ -99,6 +104,15 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
   // assistant text messages, and only when a correction handler is wired up
   // (which the parent gates on the feature flag + the user's capture consent).
   const canCorrect = message.role === 'assistant' && !message.type && typeof onCorrect === 'function' && !message._streaming
+  // Read-aloud (issue #1251) is for finished assistant prose: not a tool or
+  // status row, and not a reply that is still streaming or a replayed
+  // fragment, which would be read as if it were the whole answer. A live
+  // reply carries no type; the same reply reloaded from history is typed
+  // 'chat'. The button decides for itself whether the capability is
+  // available and shown.
+  const isProse = !message.type || message.type === 'chat'
+  const canReadAloud = message.role === 'assistant' && isProse && !message._streaming &&
+    !message._replayed && typeof message.content === 'string' && message.content.trim().length > 0
   const [isEditing, setIsEditing] = useState(false)
   const [editValue, setEditValue] = useState('')
   const editRef = useRef(null)
@@ -117,16 +131,27 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
   // The replay marker, one definition for both the full bubble and the
   // marker-only seed below. The live region stays mounted for the bubble's
   // streaming lifetime and only its contents toggle (see the effect above).
+  //
+  // Two different things can be true of a replayed row (issue #1193). A text
+  // bubble is an answer segment that is genuinely incomplete, and says so. A
+  // seed the run has already moved past (`_stepAdvanced`) is not an answer
+  // at all: the view has since shown newer steps, so "it will refresh when
+  // the response finishes" would call a transcript stale that is visibly
+  // keeping up. It then only says the run is still going -- and ChatArea
+  // drops even that when the agent-run status already does.
+  const runOnlyMarker = Boolean(message._seed && message._stepAdvanced)
   const replayMarker = message._streaming && (
     <div
       className={showReplayMarker ? 'mt-2 text-xs text-gray-400 italic flex items-center gap-1.5' : 'sr-only'}
-      data-testid={showReplayMarker ? 'stream-replay-in-progress' : undefined}
+      data-testid={showReplayMarker ? (runOnlyMarker ? 'stream-replay-run-active' : 'stream-replay-in-progress') : undefined}
       role="status"
     >
       {showReplayMarker && (
         <>
           <span className="inline-block w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse" aria-hidden="true" />
-          Answer in progress — it will refresh when the response finishes.
+          {runOnlyMarker
+            ? 'Still working — new steps appear here as they finish.'
+            : 'Answer in progress — it will refresh when the response finishes.'}
         </>
       )}
     </div>
@@ -197,23 +222,11 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
   // than `document`. A document-level listener per Message multiplies the
   // handler count by the number of messages in the chat, so one click fired
   // `copyCodeBlock` N times — wasteful even when idempotent.
-  const containerRef = useRef(null)
-  useEffect(() => {
-    const container = containerRef.current
-    if (!container) return
-    const handleCodeCopyClick = (event) => {
-      const button = event.target.closest('[data-action="copy-code"]')
-      if (!button || !container.contains(button)) return
-      event.preventDefault()
-      copyCodeBlock(button)
-    }
-    container.addEventListener('click', handleCodeCopyClick)
-    return () => {
-      container.removeEventListener('click', handleCodeCopyClick)
-    }
-  }, [])
+  const containerRef = useCodeBlockCopy()
 
-  const avatarBg = isUser ? 'bg-green-600' : isSystem ? 'bg-yellow-600' : 'bg-blue-600'
+  // Avatar and status fills are fixed palette colours, so their text is fixed
+  // too (AA in every theme): white on green-700/blue-600, black on yellow-600.
+  const avatarBg = isUser ? 'bg-green-700 text-white' : isSystem ? 'bg-yellow-600 text-black' : 'bg-blue-600 text-white'
   const avatarText = isUser ? 'Y' : isSystem ? 'S' : 'A'
   const authorName = isUser ? 'You' : isSystem ? 'System' : appName
 
@@ -261,15 +274,15 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
         failed ? 'FAILED' :
         wasInterrupted ? 'STOPPED' : 'NO STATUS'
       const statusColor =
-        isToolActive ? 'bg-blue-600' :
-        succeeded ? 'bg-green-600' :
-        failed ? 'bg-red-600' : 'bg-gray-600'
+        isToolActive ? 'bg-blue-600 text-white' :
+        succeeded ? 'bg-green-700 text-white' :
+        failed ? 'bg-red-600 text-white' : 'bg-gray-600 text-gray-100'
       // Compact rows show the outcome as a glyph rather than a text pill so the
       // whole row fits one line on a phone (#762).
       const statusGlyph =
         succeeded ? '✓' : failed ? '✗' : wasInterrupted ? '⏹' : '–'
       const statusGlyphColor =
-        succeeded ? 'text-green-400' : failed ? 'text-red-400' : 'text-gray-400'
+        succeeded ? 'atlas-fg-success' : failed ? 'atlas-fg-danger' : 'text-gray-400'
       // The compact toggle controls chrome only (avatar / author-header / bubble
       // + badge sizing). The collapse behavior is shared across both modes, so
       // details start collapsed and expand on click either way — matching the
@@ -297,12 +310,12 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
                signals that there is something to expand. */
             <button
               onClick={() => hasDetails && setToolDetailsCollapsed(!toolDetailsCollapsed)}
-              className={`no-print-hide w-full min-w-0 text-left flex flex-wrap items-center gap-2 ${hasDetails ? 'cursor-pointer hover:text-white' : 'cursor-default'} transition-colors`}
+              className={`no-print-hide w-full min-w-0 text-left flex flex-wrap items-center gap-2 ${hasDetails ? 'cursor-pointer hover:text-gray-50' : 'cursor-default'} transition-colors`}
               type="button"
               aria-expanded={hasDetails ? !toolDetailsCollapsed : undefined}
             >
               {hasDetails && (
-                <span className={`text-gray-500 text-xs flex-shrink-0 transform transition-transform duration-200 ${toolDetailsCollapsed ? 'rotate-0' : 'rotate-90'}`}>
+                <span className={`text-gray-400 text-xs flex-shrink-0 transform transition-transform duration-200 ${toolDetailsCollapsed ? 'rotate-0' : 'rotate-90'}`}>
                   ▶
                 </span>
               )}
@@ -335,13 +348,13 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
                   {statusGlyph}
                 </span>
               )}
-              <span className="font-medium text-sm min-w-0 break-words">{message.tool_name}</span>
+              <ToolNameLabel toolName={message.tool_name} className="font-medium text-sm min-w-0 break-words" />
               {isToolActive && <ToolElapsedTime timestamp={message.timestamp} toolName={message.tool_name} arguments={message.arguments} progressRaw={message.progressRaw} />}
             </button>
           ) : (
             <button
               onClick={() => hasDetails && setToolDetailsCollapsed(!toolDetailsCollapsed)}
-              className={`no-print-hide w-full min-w-0 text-left flex flex-wrap items-center gap-2 mb-3 ${hasDetails ? 'cursor-pointer hover:text-white' : 'cursor-default'} transition-colors`}
+              className={`no-print-hide w-full min-w-0 text-left flex flex-wrap items-center gap-2 mb-3 ${hasDetails ? 'cursor-pointer hover:text-gray-50' : 'cursor-default'} transition-colors`}
               type="button"
               aria-expanded={hasDetails ? !toolDetailsCollapsed : undefined}
             >
@@ -367,7 +380,7 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
               <span className={`px-2 py-1 rounded text-xs font-medium flex-shrink-0 ${statusColor}`}>
                 {statusLabel}
               </span>
-              <span className="font-medium min-w-0 break-words">{message.tool_name}</span>
+              <ToolNameLabel toolName={message.tool_name} className="font-medium min-w-0 break-words" />
               <span className="text-gray-400 text-sm min-w-0 break-words">({message.server_name})</span>
               {isToolActive && <ToolElapsedTime timestamp={message.timestamp} toolName={message.tool_name} arguments={message.arguments} progressRaw={message.progressRaw} />}
             </button>
@@ -520,14 +533,14 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
                 line (#762), so it lives here instead — the classic row still
                 shows it inline. */}
             {compactMessages && message.server_name && (
-              <div className="text-xs text-gray-500">Server: {message.server_name}</div>
+              <div className="text-xs text-gray-400">Server: {message.server_name}</div>
             )}
             {argCount > 0 && (
               <div className="border-l-2 border-blue-500 pl-3">
-                <div className="text-xs font-semibold text-blue-400 mb-1">Input Arguments</div>
+                <div className="text-xs font-semibold atlas-fg-info mb-1">Input Arguments</div>
                 <div className={`bg-gray-900 border border-gray-700 rounded-lg p-3 overflow-y-auto ${debugMode ? 'max-h-96' : 'max-h-64'}`}>
                   {debugMode && (
-                    <div className="text-xs text-yellow-500 mb-1 font-semibold">DEBUG: Raw Arguments</div>
+                    <div className="text-xs atlas-fg-warning mb-1 font-semibold">DEBUG: Raw Arguments</div>
                   )}
                   <pre className="text-xs text-gray-300 overflow-x-auto whitespace-pre-wrap">
                     {JSON.stringify(debugMode ? message.arguments : filterArgumentsForDisplay(message.arguments), null, 2)}
@@ -537,12 +550,12 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
             )}
             {message.result && (
               <div className={`border-l-2 pl-3 ${failed ? 'border-red-500' : wasInterrupted ? 'border-gray-500' : 'border-green-500'}`}>
-                <div className={`text-xs font-semibold mb-1 ${failed ? 'text-red-400' : wasInterrupted ? 'text-gray-400' : 'text-green-400'}`}>
+                <div className={`text-xs font-semibold mb-1 ${failed ? 'atlas-fg-danger' : wasInterrupted ? 'text-gray-400' : 'atlas-fg-success'}`}>
                   {failed ? 'Error Details' : wasInterrupted ? 'Stopped Before Result' : 'Output Result'}
                 </div>
                 <div className={`bg-gray-900 border border-gray-700 rounded-lg p-3 overflow-y-auto ${debugMode ? 'max-h-96' : 'max-h-64'}`}>
                   {debugMode && (
-                    <div className="text-xs text-yellow-500 mb-1 font-semibold">DEBUG: Raw Output</div>
+                    <div className="text-xs atlas-fg-warning mb-1 font-semibold">DEBUG: Raw Output</div>
                   )}
                   <pre className="text-xs text-gray-300 overflow-x-auto whitespace-pre-wrap">
                     {(() => {
@@ -561,7 +574,7 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
 
           {/* Synthesis indicator - shown on completed tool messages while LLM interprets results */}
           {message.status === 'completed' && isSynthesizing && (
-            <div className="mt-3 flex items-center gap-2 text-blue-400 border-t border-gray-700 pt-3">
+            <div className="mt-3 flex items-center gap-2 atlas-fg-info border-t border-gray-700 pt-3">
               <svg className="w-4 h-4 spinner flex-shrink-0" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
                 <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
                 <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
@@ -576,6 +589,21 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
     if (isUser || isSystem) {
       if (message.type === 'context_checkpoint') {
         return <ContextCheckpointRow message={message} />
+      }
+
+      // A refusal the conversation's owner can resolve by clearing its team
+      // prompt (issue #1169). Plain text, plus the action.
+      if (isSystem && message.recovery?.action === 'clear_team_prompt') {
+        return (
+          <div>
+            <div className="text-gray-200 whitespace-pre-wrap break-words">{message.content}</div>
+            <TeamPromptRecovery
+              conversationId={message.recovery.conversationId}
+              problem={message.recovery.problem}
+              revision={message.recovery.revision}
+            />
+          </div>
+        )
       }
 
       if (message.type === 'agent_status') {
@@ -594,7 +622,7 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
               Agent
             </span>
             {hasContent
-              ? <span className="text-purple-300 min-w-0 break-words">{message.content}</span>
+              ? <span className="atlas-fg-agent min-w-0 break-words">{message.content}</span>
               : <span className="sr-only">Agent mode started</span>}
           </div>
         )
@@ -617,29 +645,29 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
           case 'error':
           case 'critical':
           case 'emergency':
-            badgeColor = 'bg-red-500 text-white'
-            textColor = 'text-red-300'
+            badgeColor = 'atlas-status-red'
+            textColor = 'atlas-fg-danger'
             break
           case 'warning':
           case 'warn':
-            badgeColor = 'bg-yellow-500 text-black'
-            textColor = 'text-yellow-300'
+            badgeColor = 'atlas-status-yellow'
+            textColor = 'atlas-fg-warning'
             break
           case 'alert':
-            badgeColor = 'bg-orange-500 text-white'
-            textColor = 'text-orange-300'
+            badgeColor = 'atlas-status-orange'
+            textColor = 'atlas-fg-alert'
             break
           case 'info':
           case 'notice':
-            badgeColor = 'bg-blue-500 text-white'
-            textColor = 'text-blue-300'
+            badgeColor = 'atlas-status-blue'
+            textColor = 'atlas-fg-info'
             break
           case 'debug':
-            badgeColor = 'bg-gray-500 text-gray-50'
+            badgeColor = 'atlas-status-neutral'
             textColor = 'text-gray-400'
             break
           default:
-            badgeColor = 'bg-blue-500 text-white'
+            badgeColor = 'atlas-status-blue'
             textColor = 'text-gray-200'
         }
 
@@ -659,19 +687,19 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
         switch (message.subtype) {
           case 'file-attaching':
             return (
-              <div className="text-blue-300 italic">
+              <div className="atlas-fg-info italic">
                 {message.text}
               </div>
             )
           case 'file-attached':
             return (
-              <div className="text-green-300">
+              <div className="atlas-fg-success">
                 {message.text}
               </div>
             )
           case 'file-attach-error':
             return (
-              <div className="text-red-300">
+              <div className="atlas-fg-danger">
                 {message.text}
               </div>
             )
@@ -749,6 +777,13 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
     }
   }
 
+  if (message.type === 'canvas_artifact') {
+    // The document lives in the canvas panel, not the transcript. An empty
+    // hidden node keeps the row out of the layout (including space-y gaps)
+    // without putting the script into the DOM.
+    return <div hidden className="hidden" />
+  }
+
   if (isHiddenApprovalRow) {
     // Use the HTML `hidden` attribute so Tailwind's `space-y-*` utilities
     // (`> :not([hidden]) ~ :not([hidden])`) exclude this node. The `hidden`
@@ -768,27 +803,100 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
   if (isCompact) {
     return (
       <div ref={containerRef} className="w-full min-w-0 pl-0 sm:pl-11 pr-2 text-sm">
-        {renderContent()}
-      </div>
-    )
-  }
-
-  // A marker-only seed (issue #957): a run parked between segments gets no
-  // full assistant chrome -- avatar, author and a live Copy button around no
-  // content reads as a broken reply and copies an empty string.
-  if (message._seed) {
-    return (
-      <div className="flex items-start gap-0 sm:gap-3 w-full group">
-        <div ref={containerRef} className="min-w-0 flex-1 bg-gray-800 rounded-lg p-3 sm:p-4">
-          {replayMarker}
+        {/* Retro themes back this with a transcript plate so log, tool and
+            system text never sits on raw desktop wallpaper (issue #1119). */}
+        <div className="atlas-transcript-row min-w-0">
+          {renderContent()}
         </div>
       </div>
     )
   }
 
+  // A marker-only seed (issue #957): a run parked between segments gets no
+  // assistant chrome at all -- avatar, author and a live Copy button around no
+  // content reads as a broken reply and copies an empty string, and even a
+  // bare gray bubble reads as a separate (empty) assistant message. It is a
+  // status line aligned with the transcript, not a message. ChatArea skips it
+  // entirely while a tool row or approval card already shows progress.
+  if (message._seed) {
+    return (
+      <div ref={containerRef} className="w-full min-w-0 pl-0 sm:pl-11 pr-2" data-testid="stream-replay-seed">
+        <div className="atlas-transcript-row min-w-0">{replayMarker}</div>
+      </div>
+    )
+  }
+
+  // Copy for this message. A replayed bubble holds a mid-answer fragment
+  // (issue #957): copying it pastes the fragment as if it were the finished
+  // reply. Copy returns when the reply completes (the flag clears on
+  // STREAM_END).
+  const copyButton = (extraClass, style = MESSAGE_ACTION_BUTTON) => (
+    <button
+      key="copy"
+      onClick={handleCopyMessage}
+      className={`copy-message-button ${extraClass} ${style}`}
+      title="Copy message to clipboard"
+      type="button"
+    >
+      <Copy className="w-4 h-4" aria-hidden="true" />
+    </button>
+  )
+
+  // User-message actions (Edit, Copy) stay in the bubble's header row and
+  // reveal on hover or focus (always on touch screens, index.css): the
+  // header row is there anyway, so they cost no height, and a user prompt is
+  // short enough that the top is never far away.
+  const headerButtons = []
+  if (isUser && !isEditing) {
+    if (canRewind) {
+      headerButtons.push(
+        <button
+          key="edit"
+          ref={editButtonRef}
+          onClick={startEdit}
+          className={`edit-message-button ${HOVER_REVEAL} ${USER_MESSAGE_ACTION_BUTTON}`}
+          title="Edit and resubmit (replaces the rest of the conversation)"
+          aria-label="Edit and resubmit message"
+          type="button"
+        >
+          <Pencil className="w-4 h-4" aria-hidden="true" />
+        </button>
+      )
+    }
+    if (!message._replayed) headerButtons.push(copyButton(HOVER_REVEAL, USER_MESSAGE_ACTION_BUTTON))
+  }
+
+  // Assistant actions sit in a row under the reply (issue #1268), where the
+  // reader finishes a long answer, and are always visible -- a touch screen
+  // cannot hover. Order follows the reader's likely next step: copy, listen,
+  // then the rarer correction. Nothing on a reply that is still streaming:
+  // its text is not final, and a row that slides down with every token is
+  // noise.
+  const actionButtons = []
+  if (!isUser && !isSystem && !message._streaming) {
+    if (!message._replayed) actionButtons.push(copyButton(''))
+    if (canReadAloud) {
+      actionButtons.push(<ReadAloudButton key="read-aloud" content={message.content} />)
+    }
+    if (canCorrect) {
+      actionButtons.push(
+        <button
+          key="correct"
+          onClick={() => onCorrect(message)}
+          className={`correct-turn-button ${MESSAGE_ACTION_BUTTON}`}
+          title="Correct this turn (pick the tool the assistant should have used)"
+          aria-label="Correct this turn"
+          type="button"
+        >
+          <RotateCcw className="w-4 h-4" aria-hidden="true" />
+        </button>
+      )
+    }
+  }
+
   return (
     <div className={`flex items-start gap-0 sm:gap-3 ${isUser ? 'flex-row-reverse' : 'w-full'} group`}>
-      <div className={`w-8 h-8 rounded-full ${avatarBg} items-center justify-center text-white text-sm font-medium flex-shrink-0 hidden sm:flex`}>
+      <div className={`w-8 h-8 rounded-full ${avatarBg} items-center justify-center text-sm font-medium flex-shrink-0 hidden sm:flex`}>
         {avatarText}
       </div>
 
@@ -796,7 +904,7 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
           shrink (min-w-0): with the default min-width:auto a single unbroken
           token inside would push the row past the viewport. */}
       <div ref={containerRef} className={`min-w-0 ${isUser ? 'max-w-[85%] sm:max-w-[70%] user-message-bubble' : 'flex-1 bg-gray-800'} rounded-lg p-3 sm:p-4`}>
-        <div className="flex items-center justify-between mb-2">
+        <div className="flex items-center justify-between mb-1 sm:mb-2">
           <div className="flex items-center gap-2">
             <div className="text-sm font-medium text-gray-300">
               {authorName}
@@ -808,46 +916,8 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
               </span>
             )}
           </div>
-          {!isSystem && (
-            <div className="flex items-center gap-1">
-              {canRewind && !isEditing && (
-                <button
-                  ref={editButtonRef}
-                  onClick={startEdit}
-                  className="edit-message-button opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100 bg-gray-700 hover:bg-gray-600 border border-gray-600 text-gray-200 p-1.5 rounded text-xs transition-all duration-200 cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500 ml-2"
-                  title="Edit and resubmit (replaces the rest of the conversation)"
-                  aria-label="Edit and resubmit message"
-                  type="button"
-                >
-                  <Pencil className="w-3 h-3" />
-                </button>
-              )}
-              {canCorrect && (
-                <button
-                  onClick={() => onCorrect(message)}
-                  className="correct-turn-button opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100 bg-gray-700 hover:bg-gray-600 border border-gray-600 text-gray-200 p-1.5 rounded text-xs transition-all duration-200 cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500 ml-2"
-                  title="Correct this turn (pick the tool the assistant should have used)"
-                  aria-label="Correct this turn"
-                  type="button"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                </button>
-              )}
-              {!message._replayed && (
-                // A replayed bubble holds a mid-answer fragment (issue #957):
-                // copying it pastes the fragment as if it were the finished
-                // reply. Copy returns when the reply completes (the flag
-                // clears on STREAM_END).
-                <button
-                  onClick={handleCopyMessage}
-                  className="copy-message-button opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100 bg-gray-700 hover:bg-gray-600 border border-gray-600 text-gray-200 p-1.5 rounded text-xs transition-all duration-200 cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500 ml-2"
-                  title="Copy message to clipboard"
-                  type="button"
-                >
-                  <Copy className="w-3 h-3" />
-                </button>
-              )}
-            </div>
+          {headerButtons.length > 0 && (
+            <div className="flex items-center gap-1 -my-1">{headerButtons}</div>
           )}
         </div>
         {isEditing ? (
@@ -863,7 +933,7 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
             />
             <div className="flex items-center justify-end gap-2">
               <span className="mr-auto text-xs text-gray-400">
-                Resubmitting replaces the messages below. <span className="text-gray-500">Enter to send, Shift+Enter for newline, Esc to cancel.</span>
+                Resubmitting replaces the messages below. <span className="text-gray-400">Enter to send, Shift+Enter for newline, Esc to cancel.</span>
               </span>
               <button
                 onClick={cancelEdit}
@@ -891,6 +961,17 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
           <span className="inline-block w-2 h-4 bg-blue-400 animate-pulse ml-0.5 align-text-bottom" aria-label="Generating response..." />
         )}
         {replayMarker}
+        {actionButtons.length > 0 && (
+          // Code-block copy buttons stay in their own block headers.
+          <div
+            role="group"
+            aria-label="Response actions"
+            data-testid="message-actions"
+            className="message-actions flex flex-wrap items-center gap-1 mt-2 -mb-1 -ml-1.5"
+          >
+            {actionButtons}
+          </div>
+        )}
       </div>
     </div>
   )

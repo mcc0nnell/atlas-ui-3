@@ -1,7 +1,7 @@
 # Keep the builder and runtime Python ABI identical.
 FROM docker.io/library/python:3.14-slim-bookworm@sha256:48b13b003dda20b16f9442b8475aa05fe21bf6579a8c881db92ffb4d8fd20f83 AS python-base
 
-FROM docker.io/library/node:26-bookworm-slim@sha256:28147155d47dc31abe0a46e0d12b59b2fb3d0a2dcc5dc65fce76a074180b16fe AS frontend-build
+FROM docker.io/library/node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS frontend-build
 WORKDIR /app/frontend
 COPY frontend/package*.json ./
 ENV NPM_CONFIG_CACHE=/app/.npm
@@ -15,6 +15,9 @@ ARG VITE_FEATURE_ANIMATED_LOGO="true"
 ENV VITE_FEATURE_ANIMATED_LOGO=${VITE_FEATURE_ANIMATED_LOGO}
 ARG VITE_FEATURE_RAG_CITATIONS="true"
 ENV VITE_FEATURE_RAG_CITATIONS=${VITE_FEATURE_RAG_CITATIONS}
+# Retro Design System themes (#1119); "false" compiles the catalog out.
+ARG VITE_FEATURE_RETRO_THEMES="true"
+ENV VITE_FEATURE_RETRO_THEMES=${VITE_FEATURE_RETRO_THEMES}
 # Optional welcome screen text; empty keeps the built-in default message.
 ARG VITE_WELCOME_MESSAGE=""
 ENV VITE_WELCOME_MESSAGE=${VITE_WELCOME_MESSAGE}
@@ -23,7 +26,7 @@ ARG APP_VERSION="unknown"
 ENV GIT_HASH=${GIT_HASH} APP_VERSION=${APP_VERSION}
 RUN npm run build
 
-FROM ghcr.io/astral-sh/uv:0.13.5@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff AS uv
+FROM ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv
 
 FROM python-base AS python-build
 COPY --from=uv /uv /usr/local/bin/uv
@@ -37,7 +40,7 @@ RUN find /app/atlas -type d \( -name tests -o -name __pycache__ \) -prune -exec 
     find /app/atlas/mcp -type f -name 'test_*.py' -delete
 # Use the lock and a real package, never a stub or an editable installation.
 # The MCP extras are required by the bundled subprocess servers.
-RUN uv sync --frozen --no-dev --extra mcp-demos --no-editable
+RUN uv sync --frozen --no-dev --extra mcp-demos --extra migrations --no-editable
 RUN mkdir -p /app/config && \
     find /app/atlas/config -maxdepth 1 -type f \
       \( -name '*.json' -o -name '*.yml' -o -name '*.yaml' -o -name '*.md' \) \
@@ -71,6 +74,11 @@ COPY --from=python-build /app/.venv /app/.venv
 # depending on an editable package's build-time source directory.
 COPY --from=python-build /app/atlas /app/atlas
 COPY --from=python-build /app/prompts /app/prompts
+# Schema migrations: each pod's init container runs
+# `python -m atlas.modules.chat_history.schema_migration` (alembic upgrade head
+# under a PostgreSQL advisory lock); see docs/admin/kubernetes-staging.md.
+COPY alembic.ini /app/alembic.ini
+COPY alembic/ /app/alembic/
 COPY --from=python-build --chown=atlas:atlas /app/config /app/config
 ARG GIT_HASH="unknown"
 ENV VIRTUAL_ENV=/app/.venv \

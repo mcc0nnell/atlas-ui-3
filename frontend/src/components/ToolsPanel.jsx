@@ -4,11 +4,11 @@ import { memo, useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { useChat } from '../contexts/ChatContext'
 import { useMarketplace } from '../contexts/MarketplaceContext'
 import { classificationsOf } from '../utils/complianceAccess'
-import { classificationsDisplayLabel } from '../utils/complianceDisplay'
+import { classificationsDisplayLabel, permitsAllClassifications } from '../utils/complianceDisplay'
 import UnsavedChangesDialog from './UnsavedChangesDialog'
 import TokenInputModal from './TokenInputModal'
 import { useServerAuthStatus } from '../hooks/useServerAuthStatus'
-import { sortAtlasFirst } from '../constants/atlasTools'
+import { sortAtlasFirst, atlasToolGroup, subagentToolLabel } from '../constants/atlasTools'
 import {
   SEARCH_AUTO_ENABLED_NOTE,
   SEARCH_EXPLICIT_NOTE,
@@ -25,7 +25,7 @@ import { FOCUS_RING } from '../utils/focusRing'
 // aria-pressed, and the hover no longer previews the "on" colour -- that made
 // an off chip look selected under the pointer.
 const selectionChipClass = (selected) => `inline-flex items-center gap-1 px-2 py-0.5 text-xs rounded text-gray-50 transition-colors ${FOCUS_RING} ${
-  selected ? 'bg-green-600 hover:bg-green-700' : 'bg-gray-600 hover:bg-gray-500'
+  selected ? 'bg-green-700 hover:bg-green-800 text-white' : 'bg-gray-600 hover:bg-gray-700 text-gray-50'
 }`
 
 const SelectionMark = ({ selected }) => (selected
@@ -645,6 +645,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
           is_exclusive: toolServer.is_exclusive,
           compliance_level: toolServer.compliance_level,
           allowed_data_classifications: toolServer.allowed_data_classifications,
+          all_data_classifications: toolServer.all_data_classifications,
           auth_type: toolServer.auth_type,
           tools: toolServer.tools || [],
           tools_detailed: toolServer.tools_detailed || [],
@@ -665,6 +666,10 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
           author: promptServer.author,
           help_email: promptServer.help_email,
           is_exclusive: false,
+          // Carry the classification metadata the same way tool rows do, so a
+          // prompt-only server shows its badge too (issue #1262).
+          compliance_level: promptServer.compliance_level,
+          allowed_data_classifications: promptServer.allowed_data_classifications,
           auth_type: promptServer.auth_type,
           tools: [],
           tools_detailed: [],
@@ -678,6 +683,15 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
         // Also update auth_type if not already set
         if (!allServers[promptServer.server].auth_type && promptServer.auth_type) {
           allServers[promptServer.server].auth_type = promptServer.auth_type
+        }
+        // Fill classification metadata the tool entry lacks, so a server is
+        // badged the same whether it offers tools, prompts, or both.
+        const merged = allServers[promptServer.server]
+        if (merged.compliance_level == null && promptServer.compliance_level != null) {
+          merged.compliance_level = promptServer.compliance_level
+        }
+        if (merged.allowed_data_classifications == null && promptServer.allowed_data_classifications != null) {
+          merged.allowed_data_classifications = promptServer.allowed_data_classifications
         }
       }
     })
@@ -741,8 +755,11 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
       return true
     }
     
-    // Search in tool names
-    if (server.tools.some(tool => tool.toLowerCase().includes(searchLower))) {
+    // Search in tool names, and in the title a subagent tool is shown by
+    if (server.tools.some(tool =>
+      tool.toLowerCase().includes(searchLower)
+      || (subagentToolLabel(`${server.server}_${tool}`) || '').toLowerCase().includes(searchLower)
+    )) {
       return true
     }
     
@@ -888,9 +905,9 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
       <div className="space-y-1">
         {Object.entries(properties).map(([paramName, paramDef]) => (
           <div key={paramName} className="text-xs">
-            <span className="font-mono text-blue-300">{paramName}</span>
+            <span className="font-mono atlas-fg-info">{paramName}</span>
             {required.includes(paramName) && (
-              <span className="text-red-400 ml-1">*</span>
+              <span className="atlas-fg-danger ml-1">*</span>
             )}
             <span className="text-gray-400 ml-2">({paramDef.type || DEFAULT_PARAM_TYPE})</span>
             {paramDef.description && (
@@ -914,14 +931,14 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
           <div className="flex gap-3">
             <button
               onClick={navigateToMarketplace}
-              className="flex-1 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium transition-colors flex items-center justify-center gap-2"
+              className="flex-1 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-sm font-medium transition-colors flex items-center justify-center gap-2 text-white"
             >
               <Plus className="w-4 h-4" />
               Add from Marketplace
             </button>
             <button
               onClick={handleClearAll}
-              className="px-3 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-sm font-medium transition-colors flex items-center gap-2"
+              className="px-3 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-sm font-medium transition-colors flex items-center gap-2 text-white"
               title="Clear all tool and prompt selections"
             >
               <Trash2 className="w-3 h-3" />
@@ -940,8 +957,8 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
               role={oauthNotice.error ? 'alert' : 'status'}
               className={`flex items-start gap-2 px-3 py-2 rounded text-xs ${
                 oauthNotice.error
-                  ? 'bg-red-600/20 text-red-300'
-                  : 'bg-green-600/20 text-green-300'
+                  ? 'atlas-notice-danger border'
+                  : 'atlas-notice-success border'
               }`}
             >
               <span className="flex-1">
@@ -982,10 +999,10 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
           {serverList.length === 0 ? (
             <div className="text-gray-400 text-center py-12 px-6">
               <div className="text-lg mb-4">No servers selected</div>
-              <p className="mb-6 text-gray-500">Add MCP servers from the marketplace to enable tools, integrations, and prompts</p>
+              <p className="mb-6 text-gray-400">Add MCP servers from the marketplace to enable tools, integrations, and prompts</p>
               <button
                 onClick={navigateToMarketplace}
-                className="px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors font-medium"
+                className="px-6 py-3 bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors font-medium text-white"
               >
                 Browse Marketplace
               </button>
@@ -1017,7 +1034,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
               {filteredServers.length === 0 ? (
                 <div className="text-gray-400 text-center py-12 px-6">
                   <div className="text-lg mb-4">No results found</div>
-                  <p className="text-gray-500">Try adjusting your search terms</p>
+                  <p className="text-gray-400">Try adjusting your search terms</p>
                 </div>
               ) : (
                 <div className="px-4 pb-4 space-y-3">
@@ -1049,7 +1066,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                           </button>
                           
                           {/* Server Icon */}
-                          <div className="bg-gray-600 rounded p-1.5 flex-shrink-0">
+                          <div className="bg-gray-600 rounded p-1.5 flex-shrink-0 text-gray-50">
                             <Server className="w-3 h-3 text-gray-300" />
                           </div>
                           
@@ -1063,12 +1080,18 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                 ({totalItems} {totalItems === 1 ? 'item' : 'items'})
                               </span>
                               {server.is_exclusive && (
-                                <span className="px-1.5 py-0.5 bg-orange-600 text-xs rounded text-white flex-shrink-0">
+                                <span className="px-1.5 py-0.5 bg-orange-700 text-xs rounded flex-shrink-0 text-white">
                                   Exclusive
                                 </span>
                               )}
                               {complianceEnabled && classificationsDisplayLabel(server, complianceLevels) && (
-                                <span className="px-1.5 py-0.5 bg-blue-600 text-xs rounded text-white flex items-center gap-1 flex-shrink-0">
+                                <span
+                                  className="px-1.5 py-0.5 bg-blue-600 text-xs rounded text-white flex items-center gap-1 flex-shrink-0"
+                                  data-testid="server-classification-badge"
+                                  title={permitsAllClassifications(server)
+                                    ? 'Permitted for all data classifications'
+                                    : `Allowed data classifications: ${classificationsDisplayLabel(server, complianceLevels)}`}
+                                >
                                   <Shield className="w-3 h-3" />
                                   {classificationsDisplayLabel(server, complianceLevels)}
                                 </span>
@@ -1100,10 +1123,10 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                     disabled={connecting}
                                     className={`flex-shrink-0 p-1 rounded ${FOCUS_RING} ${
                                       connecting
-                                        ? 'bg-yellow-600/20 text-yellow-400 cursor-wait'
+                                        ? 'atlas-notice-warning cursor-wait'
                                         : isAuthenticated
-                                        ? 'bg-green-600/20 hover:bg-green-600/30 text-green-400'
-                                        : 'bg-yellow-600/20 hover:bg-yellow-600/30 text-yellow-400'
+                                        ? 'atlas-notice-success hover:opacity-90'
+                                        : 'atlas-notice-warning hover:opacity-90'
                                     }`}
                                     title={
                                       connecting
@@ -1152,7 +1175,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                         e.stopPropagation()
                                         toggleDescriptionExpansion(server.server)
                                       }}
-                                      className="text-xs text-blue-400 hover:text-blue-300 transition-colors"
+                                      className="text-xs atlas-fg-info hover:underline transition-colors"
                                     >
                                       Show less
                                     </button>
@@ -1163,7 +1186,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                       e.stopPropagation()
                                       toggleDescriptionExpansion(server.server)
                                     }}
-                                    className="text-xs text-blue-400 hover:text-blue-300 transition-colors"
+                                    className="text-xs atlas-fg-info hover:underline transition-colors"
                                   >
                                     Show more details...
                                   </button>
@@ -1172,7 +1195,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                             )}
                             
                             {/* Author and help email info */}
-                            <div className="flex items-center gap-3 mb-2 text-xs text-gray-500">
+                            <div className="flex items-center gap-3 mb-2 text-xs text-gray-400">
                               {server.author && (
                                 <div className="flex items-center gap-1">
                                   <User className="w-3 h-3" />
@@ -1184,7 +1207,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                   <Mail className="w-3 h-3" />
                                   <a 
                                     href={`mailto:${server.help_email}`}
-                                    className="hover:text-blue-400 transition-colors"
+                                    className="hover:text-gray-100 transition-colors"
                                     onClick={(e) => e.stopPropagation()}
                                   >
                                     {server.help_email}
@@ -1200,7 +1223,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                     nothing to list until the user connects; say
                                     so rather than showing a blank body. */}
                                 {totalItems === 0 && (
-                                  <p className="text-xs text-gray-500 italic mb-2">
+                                  <p className="text-xs text-gray-400 italic mb-2">
                                     {authState.connectable && !authState.isAuthenticated
                                       ? 'Tools appear after you connect.'
                                       : 'No tools discovered yet.'}
@@ -1214,8 +1237,19 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                       <span className="text-sm font-bold text-gray-50">Tools</span>
                                     </div>
                                     <div className="flex flex-wrap gap-1">
-                {server.tools.map(tool => {
+                {server.tools.map((tool, toolIndex) => {
                                     const toolKey = `${server.server}_${tool}`
+                                    // The subagent tools sit together under
+                                    // one heading and are titled by what they
+                                    // do (#1141); the tool name stays visible
+                                    // in the chip's tooltip and details.
+                                    const toolGroup = atlasToolGroup(toolKey)
+                                    const previousTool = server.tools[toolIndex - 1]
+                                    const startsGroup = Boolean(toolGroup) && (
+                                      toolIndex === 0
+                                      || atlasToolGroup(`${server.server}_${previousTool}`) !== toolGroup
+                                    )
+                                    const toolLabel = subagentToolLabel(toolKey) || tool
                                     // The built-in search tool is on because the
                                     // user selected data sources (#1102). It is
                                     // shown as on and cannot be switched off
@@ -1229,6 +1263,14 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
 
                                     return (
                                       <div key={tool} className="flex flex-col gap-1 w-full">
+                                        {startsGroup && (
+                                          <p
+                                            className="text-xs font-semibold uppercase tracking-wide text-gray-300 mt-2"
+                                            data-testid={`tool-group-${toolGroup}`}
+                                          >
+                                            {toolGroup}
+                                          </p>
+                                        )}
                                         <div className="flex items-center gap-1">
                                           <button
                                             type="button"
@@ -1245,16 +1287,16 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                               ? (explicit
                                                 ? SEARCH_EXPLICIT_REMOVE_TITLE
                                                 : SEARCH_AUTO_ENABLED_SELECT_TITLE)
-                                              : `Click to ${isSelected ? 'disable' : 'enable'} ${tool}`}
+                                              : `Click to ${isSelected ? 'disable' : 'enable'} ${toolLabel === tool ? tool : `${toolLabel} (${toolKey})`}`}
                                           >
                                             <SelectionMark selected={isSelected} />
-                                            {tool}
+                                            {toolLabel}
                                           </button>
                                           {toolDetail && (
                                             <button
                                               type="button"
                                               onClick={() => toggleToolExpansion(toolKey)}
-                                              className={`p-0.5 rounded bg-gray-600 hover:bg-gray-500 text-gray-300 transition-colors ${FOCUS_RING}`}
+                                              className={`p-0.5 rounded bg-gray-600 hover:bg-gray-700 transition-colors text-gray-50 ${FOCUS_RING}`}
                                               title={isToolExpanded ? 'Hide tool details' : 'Show tool details'}
                                               aria-label={`${isToolExpanded ? 'Hide' : 'Show'} details for ${tool}`}
                                               aria-expanded={isToolExpanded}
@@ -1264,12 +1306,12 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                           )}
                                         </div>
                                         {autoEnabled && (
-                                          <p className="text-xs text-blue-300">
+                                          <p className="text-xs atlas-fg-info">
                                             {SEARCH_AUTO_ENABLED_NOTE}
                                           </p>
                                         )}
                                         {autoEnabled && explicit && (
-                                          <p className="text-xs text-blue-300">
+                                          <p className="text-xs atlas-fg-info">
                                             {SEARCH_EXPLICIT_NOTE}
                                           </p>
                                         )}
@@ -1329,7 +1371,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                             <button
                                               type="button"
                                               onClick={() => togglePromptExpansion(promptKey)}
-                                              className={`p-0.5 rounded bg-gray-600 hover:bg-gray-500 text-gray-300 transition-colors ${FOCUS_RING}`}
+                                              className={`p-0.5 rounded bg-gray-600 hover:bg-gray-700 transition-colors text-gray-50 ${FOCUS_RING}`}
                                               title={isPromptExpanded ? 'Hide prompt description' : 'Show prompt description'}
                                               aria-label={`${isPromptExpanded ? 'Hide' : 'Show'} description for ${prompt.name}`}
                                               aria-expanded={isPromptExpanded}
@@ -1346,7 +1388,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                                 <p className="font-semibold text-gray-300 mb-1">Description:</p>
                                                 <p className="text-gray-400 whitespace-pre-wrap">{truncatedDescription}</p>
                                                 {isTruncated && (
-                                                  <p className="text-xs text-yellow-400 mt-2 italic">
+                                                  <p className="text-xs atlas-fg-warning mt-2 italic">
                                                     {TRUNCATION_MESSAGE}
                                                   </p>
                                                 )}
@@ -1372,8 +1414,8 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                               onClick={() => toggleServerItems(server.server)}
                               className={`px-3 py-1.5 rounded text-xs font-medium transition-colors ${FOCUS_RING} ${
                                 isServerAllSelected(server.server)
-                                  ? 'bg-green-600 hover:bg-green-700 text-white'
-                                  : 'bg-gray-600 hover:bg-gray-500 text-gray-200'
+                                  ? 'bg-green-700 hover:bg-green-800 text-white'
+                                  : 'bg-gray-600 hover:bg-gray-700 text-gray-50'
                               }`}
                               title={isServerAllSelected(server.server)
                                 ? `Everything from ${server.server} is on. Click to turn it all off`
@@ -1400,8 +1442,8 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
             disabled={embedded && !hasChanges}
             className={`px-4 py-2 rounded-lg transition-colors ${
               embedded && !hasChanges
-                ? 'bg-gray-600 text-gray-400 cursor-not-allowed'
-                : 'bg-gray-600 hover:bg-gray-500 text-gray-200'
+                ? 'bg-gray-600 cursor-not-allowed text-gray-50'
+                : 'bg-gray-600 hover:bg-gray-700 text-gray-50'
             }`}
           >
             {embedded ? 'Discard Changes' : 'Cancel'}
@@ -1464,20 +1506,20 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
               This will remove your saved token for this server. You'll need to re-enter it to use this server again.
             </p>
             {disconnectError && (
-              <div className="p-3 mb-4 bg-red-900/30 border border-red-700 rounded-lg text-red-300 text-sm">
+              <div className="p-3 mb-4 border rounded-lg text-sm atlas-notice-danger">
                 {disconnectError}
               </div>
             )}
             <div className="flex justify-end gap-3">
               <button
                 onClick={closeDisconnectConfirm}
-                className="px-4 py-2 rounded-lg bg-gray-600 hover:bg-gray-500 text-gray-200 transition-colors"
+                className="px-4 py-2 rounded-lg bg-gray-600 hover:bg-gray-700 transition-colors text-gray-50"
               >
                 Cancel
               </button>
               <button
                 onClick={handleDisconnect}
-                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white transition-colors"
+                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 transition-colors text-white"
               >
                 Disconnect
               </button>

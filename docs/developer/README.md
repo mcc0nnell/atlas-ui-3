@@ -1,6 +1,6 @@
 # Developer's Guide
 
-Last updated: 2026-10-29
+Last updated: 2026-11-04
 
 Technical reference for contributors to Atlas UI 3. These pages describe how
 the system works *today*. Point-in-time records of how individual features were
@@ -10,7 +10,9 @@ built live under [design-notes/](design-notes/README.md).
 
 - [Architecture Overview](architecture.md) - Backend clean-architecture layers and frontend context model
 - [Development Conventions](conventions.md) - Coding standards and project conventions
+- [Retro Design System Theme Registry](theme-registry.md) - Build-time theme registration, MIT attribution, and accessibility
 - [Test Isolation](test-isolation.md) - What the test suite guarantees about shared state, and the rules that keep it order-independent
+- [Load and Scale Profiles](load-testing.md) - Reproducible multi-replica load profiles (WebSocket, reconnect storms, OIDC + token exchange, agent runs) with latency, error, connection and resource reports
 
 ## MCP Tool Development
 
@@ -35,6 +37,9 @@ built live under [design-notes/](design-notes/README.md).
 
 - [Interrupted Turns](interrupted-turns.md) - What is persisted when a turn is stopped, and how a later turn sees the tool work
 - [Execution State](execution-state.md) - The shared snapshot a reopened conversation uses for in-progress tools, approvals, and sleep
+- [Run Coordination](run-coordination.md) - Cluster-wide run admission through Redis and the shared run-coordination key contract (#1128)
+- [Cross-Replica Run Control](run-control.md) - How stop, steer and approval reach the replica that owns a run over Redis Streams
+- [Run Addressing Table](run-addressing.md) - Which run a stop, steer or approval reaches for each entry point, address, run kind and location, with the known gaps
 
 ## Error Handling
 

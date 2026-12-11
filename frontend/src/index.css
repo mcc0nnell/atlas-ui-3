@@ -42,7 +42,9 @@
   --gray-100: 243 244 246;
   --gray-200: 229 231 235;
   --gray-300: 209 213 219;
-  --gray-400: 156 163 175;
+  /* gray-400 is the secondary-text step; nudged from Tailwind 156 163 175 so it
+     reaches AA on gray-700 controls and hover rows too (issue #1119). */
+  --gray-400: 170 176 187;
   --gray-500: 107 114 128;
   --gray-600: 75 85 99;
   --gray-700: 55 65 81;
@@ -56,7 +58,9 @@
   --gray-100: 31 41 55;
   --gray-200: 55 65 81;
   --gray-300: 75 85 99;
-  --gray-400: 107 114 128;
+  /* Nudged from Tailwind 107 114 128 (4.39:1 on gray-800) so secondary text
+     reaches AA on gray-800 panels and gray-700 rows (issue #1119). */
+  --gray-400: 97 103 117;
   --gray-500: 156 163 175;
   --gray-600: 209 213 219;
   --gray-700: 229 231 235;
@@ -235,11 +239,35 @@
     @apply relative my-4;
   }
 
+  /* The Copy button is a flex child of the sticky .code-block-header emitted
+     by markdownRenderer.js, so it rides along when the toolbar sticks to the
+     top of the transcript while a long block scrolls (#1151). It used to be
+     absolutely positioned to the container, which stranded it at the
+     container's original top once the toolbar started sticking. */
   .copy-button {
-    @apply absolute top-2 right-2 bg-gray-700 border border-gray-600 text-gray-200 px-2 py-1 rounded text-xs cursor-pointer opacity-0 transition-opacity;
+    @apply bg-gray-700 border border-gray-600 text-gray-200 px-2 py-1 rounded text-xs cursor-pointer opacity-0 transition-opacity;
   }
 
-  .code-block-container:hover .copy-button {
+  /* Sticky offsets are measured from the scroller's padding edge, so a
+     top-0 toolbar in the transcript (p-2 sm:p-4) stuck 8-16px below the
+     scroller's top and code lines showed through the gap above it. Pull it up
+     by the transcript padding so it sits flush (#1151). The canvas scroller
+     has no padding, so top-0 is already flush there. */
+  .chat-messages .code-block-header {
+    top: -0.5rem;
+  }
+
+  @media (min-width: 640px) {
+    .chat-messages .code-block-header {
+      top: -1rem;
+    }
+  }
+
+  /* Keyboard users reach the button by Tab, not hover: reveal it on focus so
+     a focused control is never invisible (#1151). */
+  .code-block-container:hover .copy-button,
+  .code-block-container:focus-within .copy-button,
+  .copy-button:focus-visible {
     @apply opacity-100;
   }
 
@@ -370,7 +398,13 @@
 
   /* Syntax highlighting enhancements */
   .code-block-container {
-    @apply rounded-lg overflow-hidden border border-gray-700;
+    /* No clipping on this container: a clipped ancestor becomes the sticky
+       containing box, which would pin the .code-block-header toolbar to a
+       container that never scrolls instead of the transcript scroller it must
+       follow (#1151). The rounded silhouette is preserved by rounding the
+       toolbar's top corners and the <pre>'s bottom corners in the renderer
+       markup. */
+    @apply rounded-lg border border-gray-700;
   }
 
   .code-block-container .hljs {
@@ -672,23 +706,96 @@
   border-left-color: rgba(79, 70, 229, 0.45);
 }
 
-/* User message bubble: blue in dark mode, lighter blue in light mode */
+/* User message bubble: theme accent when a retro theme sets the variables,
+ * otherwise the classic Atlas blue (dark) / light-blue (light) defaults. */
 .user-message-bubble {
-  background-color: #2563eb;
+  background-color: var(--atlas-user-bubble-bg, #2563eb);
+  color: var(--atlas-user-bubble-fg, #ffffff);
 }
+.user-message-bubble .text-gray-300 { color: var(--atlas-user-bubble-fg, #ffffff); }
+.user-message-bubble .text-gray-200 { color: inherit; }
 [data-theme="light"] .user-message-bubble {
-  background-color: #dbeafe;
-  color: #1e3a5f;
+  background-color: var(--atlas-user-bubble-bg, #dbeafe);
+  color: var(--atlas-user-bubble-fg, #1e3a5f);
 }
 [data-theme="light"] .user-message-bubble .text-gray-300 {
-  color: #374151;
+  color: var(--atlas-user-bubble-fg, #374151);
 }
+
+/* Fixed status pairs intentionally bypass ALL theme gray/accent bridges. */
+.atlas-status-red { background-color: #b91c1c; color: #ffffff; }
+.atlas-status-yellow { background-color: #eab308; color: #111827; }
+.atlas-status-green { background-color: #15803d; color: #ffffff; }
+.atlas-status-neutral { background-color: #4b5563; color: #ffffff; }
+.atlas-status-orange { background-color: #9a3412; color: #ffffff; }
+.atlas-status-blue { background-color: #1d4ed8; color: #ffffff; }
+
+/* Semantic transcript foregrounds (logs, system notices, tool/approval/agent
+ * headings). Generated per theme in baseThemes.generated.css and
+ * retroCatalog.generated.css so each reaches 4.5:1 on the panels the text sits
+ * on; the fallbacks are the original dark-mode Tailwind shades. */
+.atlas-fg-danger { color: var(--atlas-fg-danger, #fca5a5); }
+.atlas-fg-warning { color: var(--atlas-fg-warning, #fde047); }
+.atlas-fg-alert { color: var(--atlas-fg-alert, #fdba74); }
+.atlas-fg-info { color: var(--atlas-fg-info, #93c5fd); }
+.atlas-fg-success { color: var(--atlas-fg-success, #86efac); }
+.atlas-fg-agent { color: var(--atlas-fg-agent, #d8b4fe); }
+/* Text-safe forms of the gray-600/700 steps. The ramps use those steps as
+ * surface tints, so dim metadata text (sidebar timestamps, message counts)
+ * uses these instead of text-gray-600/700. */
+.atlas-text-gray-600 { color: rgb(var(--atlas-text-gray-600, var(--gray-500))); }
+.atlas-text-gray-700 { color: rgb(var(--atlas-text-gray-700, var(--gray-500))); }
+
+/* Status notices (composer warnings, error boxes, the agent-run strip, tone
+   chips): opaque per-theme tints from build-retro-catalog.py with text that
+   reaches AA on that exact tint, so nothing depends on what a translucent
+   fill happens to sit on. Children inherit the notice text colour; keep
+   emphasis to font weight rather than another fixed shade. */
+.atlas-notice-danger {
+  background-color: rgb(var(--atlas-notice-danger-bg));
+  border-color: rgb(var(--atlas-notice-danger-border));
+  color: rgb(var(--atlas-notice-danger-fg));
+}
+.atlas-notice-warning {
+  background-color: rgb(var(--atlas-notice-warning-bg));
+  border-color: rgb(var(--atlas-notice-warning-border));
+  color: rgb(var(--atlas-notice-warning-fg));
+}
+.atlas-notice-alert {
+  background-color: rgb(var(--atlas-notice-alert-bg));
+  border-color: rgb(var(--atlas-notice-alert-border));
+  color: rgb(var(--atlas-notice-alert-fg));
+}
+.atlas-notice-info {
+  background-color: rgb(var(--atlas-notice-info-bg));
+  border-color: rgb(var(--atlas-notice-info-border));
+  color: rgb(var(--atlas-notice-info-fg));
+}
+.atlas-notice-success {
+  background-color: rgb(var(--atlas-notice-success-bg));
+  border-color: rgb(var(--atlas-notice-success-border));
+  color: rgb(var(--atlas-notice-success-fg));
+}
+.atlas-notice-agent {
+  background-color: rgb(var(--atlas-notice-agent-bg));
+  border-color: rgb(var(--atlas-notice-agent-border));
+  color: rgb(var(--atlas-notice-agent-fg));
+}
+
+/* Each alias is generated against the surface of its actual content state. */
+.atlas-header-accent { color: var(--atlas-header-accent); }
+.atlas-header-accent:hover { color: var(--atlas-header-hover-accent); }
+.atlas-header-menu-accent { color: var(--atlas-header-menu-accent); }
+.atlas-header-menu-accent:hover { color: var(--atlas-header-accent); }
+.prose-invert { --tw-prose-invert-links: var(--atlas-link); }
+.prose a, .message-content a { color: var(--atlas-link); }
+.prose a:hover, .message-content a:hover { color: var(--atlas-link); }
 
 /* Light mode: fix prose-invert typography colors for light backgrounds */
 [data-theme="light"] .prose-invert {
   --tw-prose-invert-body: rgb(var(--gray-300));
   --tw-prose-invert-headings: rgb(var(--gray-100));
-  --tw-prose-invert-links: #2563eb;
+  --tw-prose-invert-links: var(--atlas-link);
   --tw-prose-invert-bold: rgb(var(--gray-100));
   --tw-prose-invert-counters: rgb(var(--gray-400));
   --tw-prose-invert-bullets: rgb(var(--gray-500));
@@ -703,47 +810,47 @@
   --tw-prose-invert-td-borders: rgb(var(--gray-600));
 }
 
-/* Light mode: boost accent colors for better contrast on white backgrounds */
-[data-theme="light"] .hljs-keyword,
-[data-theme="light"] .hljs-selector-tag,
-[data-theme="light"] .hljs-literal,
-[data-theme="light"] .hljs-title,
-[data-theme="light"] .hljs-section,
-[data-theme="light"] .hljs-doctag,
-[data-theme="light"] .hljs-type,
-[data-theme="light"] .hljs-name,
-[data-theme="light"] .hljs-strong {
-  color: #2563eb; /* blue-600 */
+/* Syntax colors validated against the gray-900 code surface in every theme. */
+/* Outrank the bundled highlight.js palette, including less-common languages. */
+.code-block-container .hljs,
+.code-block-container .hljs [class*="hljs-"] {
+  color: var(--atlas-syntax-comment);
+}
+.code-block-container .hljs .hljs-addition,
+.code-block-container .hljs .hljs-deletion { background-color: transparent; }
+.code-block-container .hljs .hljs-keyword,
+.code-block-container .hljs .hljs-selector-tag,
+.code-block-container .hljs .hljs-literal,
+.code-block-container .hljs .hljs-title,
+.code-block-container .hljs .hljs-section,
+.code-block-container .hljs .hljs-doctag,
+.code-block-container .hljs .hljs-type,
+.code-block-container .hljs .hljs-name,
+.code-block-container .hljs .hljs-strong {
+  color: var(--atlas-syntax-keyword);
 }
 
-[data-theme="light"] .hljs-string,
-[data-theme="light"] .hljs-title.class_,
-[data-theme="light"] .hljs-title.class_.inherited__,
-[data-theme="light"] .hljs-title.function_,
-[data-theme="light"] .hljs-attr,
-[data-theme="light"] .hljs-symbol,
-[data-theme="light"] .hljs-bullet,
-[data-theme="light"] .hljs-link,
-[data-theme="light"] .hljs-emphasis,
-[data-theme="light"] .hljs-quote {
-  color: #16a34a; /* green-600 */
+.code-block-container .hljs .hljs-string,
+.code-block-container .hljs .hljs-title.class_,
+.code-block-container .hljs .hljs-title.class_.inherited__,
+.code-block-container .hljs .hljs-title.function_,
+.code-block-container .hljs .hljs-attr,
+.code-block-container .hljs .hljs-symbol,
+.code-block-container .hljs .hljs-bullet,
+.code-block-container .hljs .hljs-link,
+.code-block-container .hljs .hljs-emphasis,
+.code-block-container .hljs .hljs-quote {
+  color: var(--atlas-syntax-string);
 }
 
-[data-theme="light"] .hljs-number,
-[data-theme="light"] .hljs-regexp,
-[data-theme="light"] .hljs-variable,
-[data-theme="light"] .hljs-template-variable {
-  color: #ca8a04; /* yellow-600 */
+.code-block-container .hljs .hljs-number,
+.code-block-container .hljs .hljs-regexp,
+.code-block-container .hljs .hljs-variable,
+.code-block-container .hljs .hljs-template-variable {
+  color: var(--atlas-syntax-number);
 }
 
-/* Light mode: adjust link colors for better contrast */
-[data-theme="light"] .message-content a {
-  color: #2563eb; /* blue-600 */
-}
-
-[data-theme="light"] .message-content a:hover {
-  color: #1d4ed8; /* blue-700 */
-}
+.code-block-container .hljs .hljs-comment, .code-block-container .hljs .hljs-deletion, .code-block-container .hljs .hljs-meta { color: var(--atlas-syntax-comment); }
 
 /* ── Viewport containment for chat content (#747) ──
    A long unbroken string -- a tool name like basic_memory_discover_topics, a
@@ -803,6 +910,190 @@
   .chat-messages .selectable-markdown table td {
     overflow-wrap: normal;
   }
+}
+
+/* Composer box (issue #1268).
+   The message box spans the full width of one bordered box, with a compact
+   toolbar beneath it (attach, model, tools, prompt, context, dictation, stop,
+   send). The box answers the width it actually has -- a container query on
+   .composer-pinned, not the viewport -- so a narrow desktop window, a split
+   screen or an open canvas get the same narrow layout as a phone.
+   The textarea is rendered once and is never moved between parents; the
+   compact (empty, unfocused) and the expanded look differ only in these
+   rules, so focus, the caret, the on-screen keyboard and a dictation in
+   progress survive the change. The expanded box grows upward from a toolbar
+   that stays put, so nothing under the user's finger moves either. */
+.composer-pinned {
+  container-type: inline-size;
+  container-name: composer;
+}
+
+.composer-textarea {
+  min-height: 2.75rem;
+  padding: 0.625rem 0.875rem 0.25rem;
+  /* 16px: iOS zooms the page into any smaller focused field. */
+  font-size: 1rem;
+  line-height: 1.5rem;
+}
+
+.composer-toolbar-row {
+  display: flex;
+  /* When the settings wrap (a wide composer, long names) the action buttons
+     stay on the bottom line, by the thumb and under the cursor. */
+  align-items: flex-end;
+  gap: 0.375rem;
+  min-width: 0;
+  padding: 0.25rem 0.375rem 0.375rem;
+}
+
+/* Attach, dictation, stop and send. A minimum width, not a fixed one, so the
+   recording clock widens the dictation button instead of overflowing it. */
+.composer-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 2.25rem;
+  height: 2.25rem;
+  padding: 0 0.5rem;
+  border-radius: 0.5rem;
+  transition: background-color 150ms, color 150ms, border-color 150ms;
+}
+
+/* A finger needs a bigger target than a mouse pointer. */
+@media (pointer: coarse) {
+  .composer-icon-button {
+    min-width: 2.5rem;
+    height: 2.5rem;
+  }
+}
+
+/* The outline Stop's dark-theme red-300 text is too light on the light
+   theme's white; use red-700. */
+[data-theme="light"] .composer-stop-button {
+  color: rgb(185 28 28);
+  border-color: rgb(185 28 28);
+}
+
+@container composer (max-width: 40rem) {
+  /* Composing in a narrow box: once the user is in it (focus) or has a draft,
+     open it to two lines so a multiline prompt is comfortable to write and
+     review. Empty and unfocused it stays one line, which keeps the
+     transcript as tall as possible. */
+  .composer-shell:focus-within .composer-textarea,
+  .composer-shell[data-has-text="true"] .composer-textarea {
+    min-height: 4rem;
+  }
+
+  /* The header already has a workspace switcher; the one-row toolbar has no
+     room for a second one. */
+  .composer-workspace {
+    display: none !important;
+  }
+
+  /* The settings group never pushes into dictation, stop and send. A wider
+     composer wraps it onto a second line; here it stays one row. Its
+     labels are compact here (below), so it normally fits; when it still
+     cannot (a 320px phone mid agent run with many controls) it scrolls
+     sideways instead of overlapping them. The 3px padding, taken back by the
+     negative margin, keeps the focus rings (2px ring, 1px offset) inside the
+     scroller so they are not clipped. */
+  .composer-toolbar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    padding: 3px;
+    margin: -3px;
+  }
+
+  .composer-toolbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* The model pill truncates first, but never below a few characters: the
+     model is the setting people check most, so the other pills scroll
+     before it disappears. */
+  .composer-model-anchor {
+    min-width: 5rem;
+  }
+
+  .composer-model-anchor > button {
+    max-width: 100%;
+  }
+
+  /* A scroller would clip a panel opened from a trigger inside it, so the
+     panels open from the whole toolbar row instead (the row is outside the
+     scroller), spanning the composer's width, as on a phone. */
+  .composer-toolbar-row {
+    position: relative;
+  }
+
+  .composer-toolbar .composer-toolbar-anchor {
+    position: static;
+  }
+
+  .composer-toolbar .composer-toolbar-popover {
+    left: 0;
+    right: 0;
+    width: auto;
+    max-width: none;
+  }
+
+  /* The selectors' phone look, keyed on the composer's width rather than
+     the viewport's (their sm: utilities), so a narrow composer on a wide
+     screen gets it too. Text a narrow toolbar drops visually but keeps for
+     screen readers (the "tools" after the selected-tool count, the prompt
+     name): */
+  .composer-narrow-sr {
+    position: absolute !important;
+    width: 1px !important;
+    height: 1px !important;
+    padding: 0 !important;
+    margin: -1px !important;
+    overflow: hidden !important;
+    clip: rect(0, 0, 0, 0) !important;
+    white-space: nowrap !important;
+    border: 0 !important;
+  }
+
+  /* The context meter's short estimate instead of its full label and bar. */
+  .composer-narrow-show {
+    display: inline !important;
+  }
+
+  .composer-narrow-hide {
+    display: none !important;
+  }
+}
+
+@container composer (max-width: 26rem) {
+  /* A phone-width composer: attach, dictation, stop and send leave the
+     settings group about 150-200px. Trim it to icons so it fits without
+     scrolling in the common case: the context meter keeps only its gauge
+     (colour still shows the level; the accessible name keeps the numbers),
+     the tools and prompt pills drop their chevrons, and the pills sit
+     closer together. */
+  .composer-toolbar {
+    gap: 0.25rem;
+  }
+
+  .composer-xnarrow-hide {
+    display: none !important;
+  }
+
+  .composer-model-anchor {
+    min-width: 4rem;
+  }
+}
+
+/* The composer placeholder stays on one line and ellipsizes instead of
+   wrapping into a second, clipped line when the message box is narrow (a
+   landscape phone with the sidebar open, a narrowed desktop window). */
+.composer-stack textarea::placeholder {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Short windows (issue #1135).
@@ -879,6 +1170,120 @@
     .composer-stack {
       padding-right: 3.25rem;
     }
+  }
+}
+
+/* Floating feedback button on phones and touch screens.
+   The short-window rules above dock the feedback button at the bottom-right
+   of the composer band and reserve a right gutter for it, so the whole
+   composer (message box row included) loses 52px. On a phone that was 52px of
+   a 375px row; on a touch screen in landscape the 44px button also overlaps
+   the message box row, so a gutter on the toolbar row alone cannot clear it.
+   Phones (under Tailwind's sm, 640px) and short touch-only screens (a phone or
+   tablet in landscape) use the full composer width instead: the button floats
+   just above the composer, the way tall windows place it, steps aside while
+   the user types, and the transcript's scroll sentinel gets height so the last
+   message scrolls clear of it. Mouse and trackpad windows keep the dock.
+   This block comes after the short-window block because these screens are
+   also short windows (under 950px tall) and these rules must win there. */
+@media (max-width: 639px), (hover: none) and (pointer: coarse) and (max-height: 950px) {
+  .composer-stack {
+    padding-right: 0 !important;
+  }
+
+  [data-testid="feedback-button"] {
+    bottom: calc(var(--atlas-composer-height, 8rem) + 0.5rem) !important;
+    right: calc(var(--atlas-canvas-width, 0px) + 0.75rem) !important;
+    width: 2.75rem;
+    height: 2.75rem;
+  }
+
+  /* While the user is typing (keyboard up) the screen is at its smallest;
+     the floating button would sit on the transcript, so it steps aside. */
+  body:has([data-testid="composer-footer"] textarea:focus) [data-testid="feedback-button"] {
+    display: none;
+  }
+
+  .chat-scroll-sentinel {
+    height: 2.75rem;
+  }
+
+  /* The follow-up suggestion strip sits just above the composer, under the
+     floating button; keep its last chip clear of the button. The welcome
+     screen's Powered by ATLAS logo is right-aligned at the same height, so it
+     steps clear the same way. */
+  .followup-chips,
+  .welcome-powered-by {
+    padding-right: 3.75rem;
+  }
+}
+
+/* Phone widths (under Tailwind's sm, 640px).
+   The components switch to a deliberate mobile layout with sm: utilities
+   (square composer buttons, one Stop, a one-line agent status, a one-row
+   toolbar). This block holds the pieces a utility cannot express, and it
+   comes after the short-window block above because a portrait phone is also
+   a short window (under 950px tall) and these rules must win there. The
+   feedback button's phone placement is in the block above.
+   - Safe areas: the viewport meta tag deliberately does not opt into
+     viewport-fit=cover, so the browser keeps the page inside the safe area
+     (notch, home indicator). Opting in would need every fixed overlay
+     (header menu, sidebar drawer, RAG panel, toasts) to pad for the insets.
+     The on-screen keyboard is handled by --app-viewport-height
+     (utils/visualViewportHeight.js), which tracks the visual viewport.
+   - Toolbar panels open from the toolbar row, not from each trigger, so a
+     panel from a trigger near the right edge is not clipped off-screen. */
+@media (max-width: 639px) {
+  [data-testid="composer-footer"] {
+    padding: 0.5rem;
+  }
+
+  .chat-messages {
+    overscroll-behavior-y: contain;
+  }
+
+  /* Panels open from the whole toolbar row (attach to send), the bottom of
+     the composer box, so they span its full width. */
+  .composer-toolbar-row {
+    position: relative;
+  }
+
+  .composer-toolbar {
+    position: static;
+  }
+
+  /* The selectors mark their wrapper and panel with these classes (Model,
+     Tools, Prompt, Context), so a refactor of their markup keeps the phone
+     positioning instead of silently missing a DOM-shape selector. */
+  .composer-toolbar .composer-toolbar-anchor {
+    position: static;
+  }
+
+  .composer-toolbar .composer-toolbar-popover {
+    left: 0;
+    right: 0;
+    width: auto;
+    max-width: none;
+    /* The desktop caps (24-28rem) can exceed the visible room on a short
+       phone or with the keyboard up; cap to what is visible. The panel
+       opens up from the toolbar, the composer's bottom row on a phone, and
+       may cover the message box above it, so its room runs from the toolbar
+       to the top of the chat area. --atlas-chat-top is that top edge,
+       measured live (hooks/useChatTopVar.js), so the header, the compliance
+       banner and any admin banner messages, wrapped or not, all count. The
+       4rem is the toolbar band under the panel: the 2.5rem toolbar row (touch
+       sized buttons), the composer box's 0.375rem bottom padding and border,
+       and the 0.5rem footer padding below it, plus about 0.5rem for the
+       panel's own gap (0.25rem, or 0.5rem for the Context panel) and
+       clearance under the chrome. The 5rem fallback is a phone's header plus a compliance
+       banner.
+       The panels scroll inside (the tools search stays pinned), so there is
+       no comfortable floor; a floor taller than the room is what pushed the
+       panel top under the header. The 3rem floor only keeps max-height
+       valid and a sliver usable, and it wins only when the computed room is
+       under 3rem -- a visible height under the chrome plus 6.5rem -- where
+       nothing above the composer fits anyway. */
+    max-height: min(24rem, max(3rem, calc(var(--app-viewport-height, 100vh) - var(--atlas-chat-top, 5rem) - 4rem)));
   }
 }
 
@@ -1026,17 +1431,24 @@
   }
 }
 /* Touch / pointer-only devices have no hover, so hover-revealed message
-   affordances (edit & copy) would be unreachable. Keep them visible there so
-   the rewind/edit entry point is discoverable on mobile and tablets. (#142) */
+   affordances (edit, correct & copy) would be unreachable. Keep them visible there so
+   the rewind/edit entry point is discoverable on mobile and tablets. (#142)
+   The code-block Copy button joins them for #1151: it lives in the sticky
+   toolbar, and on touch devices a hover-revealed control inside an
+   always-visible toolbar must be visible to be tappable.
+   The read-aloud button (#1251) is revealed the same way and joins them. */
 @media (hover: none) {
   .edit-message-button,
-  .copy-message-button {
+  .correct-turn-button,
+  .copy-message-button,
+  .read-aloud-button,
+  .copy-button {
     opacity: 1;
   }
 }
 
-/* Keep the mobile shell inside Safari's panned visual viewport when the
-   software keyboard opens. The transcript stays independently scrollable. */
+/* iOS keyboard panning: anchor the chat shell to the visual viewport, not
+   the larger layout viewport. The transcript remains the scroll container. */
 @media (max-width: 639px) and (pointer: coarse) {
   html[style*="--app-viewport-height"] #root {
     position: fixed;
@@ -1046,11 +1458,11 @@
     height: var(--app-viewport-height, 100dvh);
     overflow: hidden;
   }
-  [data-testid="composer-footer"] textarea {
-    font-size: max(16px, 1rem);
-    max-height: min(128px, calc(var(--app-viewport-height, 100dvh) * 0.4)) !important;
-  }
+  .composer-textarea { font-size: max(16px, 1rem); }
   .composer-aux {
     max-height: min(4.5rem, calc(var(--app-viewport-height, 100dvh) * 0.2));
+  }
+  .composer-shell:focus-within .composer-textarea {
+    min-height: min(4rem, calc(var(--app-viewport-height, 100dvh) * 0.16));
   }
 }

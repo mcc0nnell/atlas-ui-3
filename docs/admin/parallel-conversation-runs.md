@@ -1,6 +1,6 @@
 # Parallel conversation runs
 
-Last updated: 2026-10-17
+Last updated: 2026-11-10
 
 Issue #884.
 
@@ -43,6 +43,7 @@ of one completion and nothing more.
 | `MAX_CONCURRENT_RUNS_PER_USER` | `5` | Maximum simultaneous runs for one user. |
 | `MAX_RUN_WALL_CLOCK_SECONDS` | `3600` | Hard limit on a single run's execution time. A run that exceeds it is stopped and recorded as **failed**. `0` disables it. |
 | `TOOL_APPROVAL_TIMEOUT_SECONDS` | `300` | How long a run waits for a tool approval or elicitation response. `0` waits indefinitely. |
+| `RUN_LEASE_SECONDS` | `30` | With `SESSION_REPOSITORY_TYPE=redis`: how long a run's ownership lease lasts without a heartbeat. When it lapses another replica marks the run **failed** (interrupted) without retrying any tool. See [run coordination](../developer/run-coordination.md). |
 
 ### The concurrency cap
 
@@ -52,6 +53,15 @@ a paused run still holds a session, MCP clients, and conversation state.
 
 A turn that would exceed the cap is refused with an `error` frame of type
 `run_limit_exceeded` and a message naming the limit. It is not queued.
+
+With Redis configured (`SESSION_REPOSITORY_TYPE=redis`), the cap and the
+one-run-per-conversation rule hold **across all replicas**: every replica
+claims the run in Redis before starting it, atomically, so two replicas racing
+for a user's last slot cannot both win. The same cap applies to browser turns,
+`atlas_launch_subagent` and the agent-runs API alike. If Redis is unreachable, new runs
+are refused (`error_type: run_coordination_unavailable`) rather than admitted
+unchecked. A replica that dies holding runs frees their slots within 30
+seconds. See [Run coordination](../developer/run-coordination.md).
 
 ### Approvals and the timeout
 
@@ -120,7 +130,7 @@ a run finished can still show how it ended.
 
 Issue #1081.
 
-A conversation started by `atlas_launch` is a real conversation in the same
+A conversation started by `atlas_launch_subagent` is a real conversation in the same
 user's history. The sidebar draws that relationship instead of listing the
 child as an unrelated entry:
 
@@ -162,6 +172,13 @@ Because the link lives on the conversation record, the hierarchy survives a
 reload, the 30-minute registry retention window and a backend restart even
 though run *status* does not.
 
+A conversation launched by the Agent Runs REST API is a root with no parent.
+It is marked by a separate, equally durable metadata field, `launch_origin`,
+and a distinct **AUTO** tag in the sidebar; see
+[Agent Runs REST API](agent-runs-api.md#how-the-user-sees-an-api-conversation).
+The two markers are independent: an API conversation that launches
+sub-conversations shows the tag and the tree controls together.
+
 ### Privacy and authorization
 
 The relationship is an id, never a copied title, model or classification. The
@@ -183,8 +200,9 @@ Client to server:
 | Message | Purpose |
 |---|---|
 | `list_runs` | Ask for every run the user can still see. Sent on connect. |
-| `stop_streaming` / `agent_control` (`action: "stop"`) | Now accept `run_id` and/or `conversation_id`. A frame with neither falls back to the connection's untracked turn, which is what older clients send. |
+| `stop_streaming` / `agent_control` (`action: "stop"`) | Now accept `run_id` and/or `conversation_id`. A frame with neither stops the plain turn on the connection's own session, which is what older clients send. |
 | `tool_approval_response` / `elicitation_response` | May carry `run_id` so the right run is resumed when several are paused. |
+| `auto_approve_tools` | `{enabled: true}` or `{enabled: false}`. Updates user-started runs this process owns so the next tool call follows the switch without a browser answering, and sends an `auto_approve` command to the owners of the user's other live runs on other replicas. |
 
 Server to client:
 
@@ -230,7 +248,9 @@ Two things close that gap:
   prompt that started the run, truncated to 200 characters -- so every tab can
   list the conversation while it runs.
 - `GET /api/conversations/{id}` and `restore_conversation` answer from the
-  run's live session when the conversation has a run in flight for the
+  run's live session (on the replica that owns the run; another replica
+  answers `GET` with `run_elsewhere`, see
+  [run coordination](../developer/run-coordination.md)) when the conversation has a run in flight for the
   requesting user: the prompt that started the turn, the tool rows so far and
   any earlier saved turns. The stored record is used once the run ends. The
   live view carries `in_flight: true` and the `run_id`.
@@ -271,6 +291,36 @@ Reopen paths consume it in two shapes:
 Either way the partial bubble is marked "answer in progress -- it will refresh
 when the response finishes": once the run ends, the client reloads the
 conversation from the store and the marker goes with the placeholder.
+
+A run reopened between segments (executing a tool, sleeping, waiting on an
+approval) has no partial text, so the client keeps an empty marker-only seed
+for reconciliation. It never renders as its own assistant bubble: while a tool
+row or approval card of the current turn is still open, that row is the
+progress indicator and the seed is not drawn at all; otherwise it shows only
+the marker line, kept below any tool rows that arrive after it. The next
+segment's text replaces the seed at the end of the transcript, below those
+rows.
+
+The marker describes one answer segment, not the run (issue #1193). A partial
+bubble keeps it for as long as its segment is open, because that text really
+is incomplete. The empty seed keeps it only for the snapshot the view was
+opened on: as soon as the transcript moves past that snapshot -- a tool row
+arrives or settles, a narration row is appended, or an open segment closes --
+the seed is marked as advanced and the "answer in progress" notice is retired,
+however many more steps the run goes on to take. The seed row itself stays
+until the run ends (the mid-run poll below is gated on it and fills it with
+the next segment's text), but it is drawn differently:
+
+- In an agent run the "Agent is running" status above the composer and the
+  busy row in the transcript already show the run, so an advanced seed is not
+  drawn at all.
+- A run with neither indicator keeps one neutral line, "Still working -- new
+  steps appear here as they finish", which says the run is alive without
+  calling a transcript stale that is visibly keeping up.
+
+A reload, a reconnect resync or opening the conversation in another tab seeds
+a new placeholder measured against the transcript it loaded, so each of those
+views starts with the notice and retires it at the next step in the same way.
 
 ### Reconnecting resynchronizes the open conversation
 
@@ -330,11 +380,41 @@ The poll is deliberately cheap to run and cheap to stop:
 
 ### Auto-approve covers background runs
 
-Auto-approve is a client setting. The client answers an approval request for
-a conversation it is **not** displaying immediately when the setting is on and
-the tool is not pinned to mandatory approval, so a multi-step run keeps going
-while the user works elsewhere. Requests the client does not answer are still
-deferred and replayed as described below.
+Auto-approve is the user's switch. The browser sends it on the chat frame
+that admits the run (`auto_approve_tools: true`) and again, as
+`auto_approve_tools`, when the switch changes or the page connects. A later
+chat or steer frame does not change a run that is already going: that frame
+can come from a stale tab. The server stores the bit on the run and, for a
+tool that is not admin-mandated, approves the call itself. No browser has to
+be connected, and navigating away does not park the run on the approval gate.
+
+The preference lives on the run record in the replica that owns the run --
+the process that executes the tools. A change received on any replica is
+applied to the user's runs it owns and sent as an `auto_approve` command to
+every other replica that owns one of the user's live runs, found through the
+shared per-user run set. The send is best effort: an owner that does not
+answer is logged and keeps its previous value. A turn that opted in keeps that
+choice after its socket closes, including when a later connection lands on
+another replica.
+
+Every chat turn is a run, including incognito, local-save and
+history-disabled turns, so the switch lives on the turn's run record and a
+toggle reaches it while the turn executes. Turning the switch off asks again.
+A toggle that could not be sent because the socket was down is sent again when
+the page reconnects.
+
+Some requests stay on the gate with the switch on: an admin-mandated tool, a
+call a policy hook escalated to "ask", and a tool call inside a launched child
+conversation (judged by launch lineage -- depth or launch spec -- since a child
+of a plain turn has no `parent_run_id`). Each `tool_approval_request`
+carries `auto_approvable`; it is `false` for those, and the browser does not
+answer a request marked that way, in the open conversation or in the
+background. The user approves or rejects it by hand. Pending requests are
+replayed when the conversation is opened again, as described below.
+
+A page that reconnects announces the latest saved setting (tabs share it), not
+the value it last rendered, so a stale second tab does not turn auto-approve
+back on.
 
 ### Pending approvals are replayed, not lost
 
@@ -349,8 +429,10 @@ approval timed out.
 An approval request that arrives while the user is looking at another
 conversation is not shown as a modal there; the conversation is marked "Needs
 approval" in the history list instead. The server keeps the request frames and
-re-sends them when that conversation is opened (`restore_conversation`) or named on
-`list_runs` after a reconnect, so they can still be answered. One agent step
+re-sends them when that conversation is opened (`restore_conversation`), so
+they can still be answered. `list_runs` reports the run's status but does not
+replay them. The frames come from the run owner's local registry, so a
+reconnect that lands on another replica does not replay the request. One agent step
 may fire several approval-gated tools in parallel, so every outstanding
 request is kept and replayed individually -- not just the latest. Without the
 replay the request ids and arguments would exist nowhere the client could
@@ -368,10 +450,15 @@ foreign-id guard) normalize email casing, the same way the conversation
 repository does.
 
 Background auto-approve covers runs the *user* started. A conversation the
-model launched (`atlas_launch`) runs on model-chosen arguments, so its
+model launched (`atlas_launch_subagent`) runs on model-chosen arguments, so its
 approval requests are not answered off-screen; the child still appears in the
 history list -- titled by its prompt -- with its "Needs approval" marker, and
-admin-pinned tools pause it until it is opened.
+only admin-pinned tools pause it until it is opened; its other tools run without
+asking, because approving the launch call covered them.
+
+A sub-conversation is started without a steering channel. A message sent to it
+while it runs is refused with `conversation_busy` and text saying it runs on its own
+and cannot take messages until it finishes; stop it or wait.
 
 Every event a tracked run emits — tokens, agent updates, tool rows, files,
 canvas, completion, errors — carries `run_id` and `conversation_id`. Tagging
@@ -415,9 +502,28 @@ These are known and deliberate, not oversights:
   from the view (rewound or edited elsewhere) falls back to a full reload
   (issue #959). Live re-attach (server-pushed frames to every connection) is
   issue #760.
-- **Multi-process deployments track runs per process.** A user whose second
-  connection lands on a different worker will not see the first worker's runs.
-  Use a single worker, or sticky sessions, until the run store is shared.
+- **The live transcript of a run stays on its owner.** A user whose second
+  connection lands on a different replica or worker cannot open the
+  transcript of a run that has not yet been saved, and the first worker's
+  runs are not in that process's registry. With Redis, admission is shared through Redis (the cap and conversation exclusivity
+  hold cluster-wide), and every replica can read a run's status. A run whose
+  replica is lost is reported failed (interrupted) by the others, with its
+  finished tool rows kept and nothing retried (see
+  [run coordination](../developer/run-coordination.md)). Stop, steer, tool
+  approval and the auto-approve switch sent to any replica are routed to the
+  replica that owns the run over the control bus, so no sticky sessions are
+  needed (see [run control](../developer/run-control.md)). Without Redis (the
+  `memory` session store), all run state is per process: use a single
+  replica and worker. While Redis is configured but down, new runs are refused
+  rather than admitted locally.
+- **Sub-conversation results work from any replica.** When a parent's next
+  turn runs on another replica, `atlas_get_subagent_runs` and
+  `atlas_get_subagent_result` find the children through the shared run
+  records, and after the 30-minute retention window (or a restart) through the
+  stored child conversations. A run listed by a replica that does not own it
+  keeps its parent, title and launch origin, so the sidebar nests it under its
+  parent. `atlas_follow_up_subagent` still has to run on the replica that
+  launched the child.
 
 ## Troubleshooting
 
