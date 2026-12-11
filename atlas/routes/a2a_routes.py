@@ -68,6 +68,27 @@ RUN_REFUSED = -32050
 RATE_LIMITED = -32051
 LAUNCH_METHODS = frozenset({"SendMessage", "SendStreamingMessage"})
 
+# A2A 0.3 method names, accepted for callers that still use them. Only the
+# names are mapped: requests and replies keep the 1.0 wire format, and the
+# A2A-Version header must still say 1.0.
+METHOD_ALIASES = {
+    "message/send": "SendMessage",
+    "message/stream": "SendStreamingMessage",
+    "tasks/get": "GetTask",
+    "tasks/cancel": "CancelTask",
+    "tasks/resubscribe": "SubscribeToTask",
+    "tasks/pushNotificationConfig/set": "CreateTaskPushNotificationConfig",
+    "tasks/pushNotificationConfig/get": "GetTaskPushNotificationConfig",
+    "tasks/pushNotificationConfig/list": "ListTaskPushNotificationConfigs",
+    "tasks/pushNotificationConfig/delete": "DeleteTaskPushNotificationConfig",
+    "agent/getAuthenticatedExtendedCard": "GetExtendedAgentCard",
+}
+
+
+def canonical_method(name: Any) -> Any:
+    return METHOD_ALIASES.get(name, name) if isinstance(name, str) else name
+
+
 _UNSUPPORTED = {
     "GetExtendedAgentCard": UNSUPPORTED_OPERATION,
 }
@@ -952,7 +973,7 @@ async def dispatch(payload: Any, peer: Peer, backend: Backend) -> dict[str, Any]
             or type(request_id) not in (str, int, type(None))
             or not isinstance(payload.get("method"), str)):
         return rpc_error(None, INVALID_REQUEST, "Invalid Request")
-    method = payload["method"]
+    method = canonical_method(payload["method"])
     params = payload.get("params")
     if isinstance(params, dict) and params.get("tenant"):
         return rpc_error(request_id, INVALID_PARAMS, "Tenant not supported")
@@ -1120,7 +1141,7 @@ async def a2a_rpc(
         return _json(200, rpc_error(request_id, VERSION_NOT_SUPPORTED,
                                     "Only A2A protocol version 1.0 is supported",
                                     {"supported": [PROTOCOL_VERSION]}))
-    if isinstance(payload, dict) and payload.get("method") in LAUNCH_METHODS:
+    if isinstance(payload, dict) and canonical_method(payload.get("method")) in LAUNCH_METHODS:
         wait = backend.limiter.check(peer.name, "launch", backend.launch_limit_per_minute)
         if wait:
             return _rate_limited(wait, payload.get("id"))

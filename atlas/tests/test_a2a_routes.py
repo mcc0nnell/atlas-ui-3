@@ -396,7 +396,7 @@ async def test_cancel(client_for, runs):
 
 @pytest.mark.parametrize("method,code", [
     ("GetExtendedAgentCard", -32004),
-    ("message/send", -32601), ("Nope", -32601),
+    ("message/unknown", -32601), ("Nope", -32601),
 ])
 async def test_unbuilt_methods(client_for, runs, method, code):
     async with client_for() as client:
