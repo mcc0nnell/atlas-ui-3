@@ -50,9 +50,11 @@ from atlas.routes.a2a_protocol import (
     project_artifact,
     project_status,
     project_task,
+    reply_artifact_id,
     version_supported,
 )
 from atlas.routes.a2a_push import PushConfigError, PushPolicy, parse_allowed_hosts, valid_id
+from atlas.routes.a2a_tokens import TokenFeed
 
 logger = logging.getLogger(__name__)
 
@@ -403,6 +405,8 @@ class Backend:
     launch_limit_per_minute: int = 20
     max_streams: int = 4
     watch_interval: float = 2.0
+    token_source: Optional[Callable[..., Any]] = None
+    chunk_interval: float = 0.1
     push_watch_max: float = 3600.0
     keepalive_interval: float = 15.0
 
@@ -619,31 +623,103 @@ def _transition_events(run: Mapping[str, Any], alias: Optional[str], include: bo
     return events
 
 
+def _chunk_event(run: Mapping[str, Any], context: str, chunk: Any) -> dict:
+    artifact: dict[str, Any] = {"artifactId": reply_artifact_id(run["run_id"]),
+                                "parts": [{"text": chunk.text}]}
+    if not chunk.append:
+        artifact["name"] = "Final reply"
+    return {"artifactUpdate": {"taskId": run["run_id"], "contextId": context,
+                               "artifact": artifact, "append": chunk.append,
+                               "lastChunk": False}}
+
+
+def _finish_events(run: Mapping[str, Any], alias: Optional[str], include: bool,
+                   feed: Optional[TokenFeed]) -> list[dict]:
+    """The closing events of a stream whose artifact was sent as token chunks.
+
+    The artifact the client holds is the sum of the chunks. When that equals the
+    completed answer, a ``lastChunk`` marker with no text closes it; when it does
+    not (a segment that never streamed, a dropped token, a truncated or edited
+    result), the full answer follows as a non-append artifact so the client ends
+    with exactly the completed answer. A run that did not complete closes its
+    artifact as partial.
+    """
+    events = _transition_events(run, alias, include)
+    if feed is None or not feed.sent_any:
+        return events
+    context = _context_for(run, alias)
+    base = {"taskId": run["run_id"], "contextId": context}
+    final = events[0].get("artifactUpdate") if len(events) > 1 else None
+    if final is not None:
+        answer = final["artifact"]["parts"][0]["text"]
+        if feed.matches(answer):
+            closing = {**base, "artifact": {"artifactId": final["artifact"]["artifactId"],
+                                            "parts": [{"text": ""}]},
+                       "append": True, "lastChunk": True}
+            return [{"artifactUpdate": closing}, events[-1]]
+        return events
+    closing = {**base, "artifact": {"artifactId": reply_artifact_id(run["run_id"]),
+                                    "parts": [{"text": ""}]},
+               "append": True, "lastChunk": True, "metadata": {"partial": True}}
+    return [{"artifactUpdate": closing}, events[-1]]
+
+
 async def _follow_run(backend: Backend, run: Mapping[str, Any], alias: Optional[str],
                       include: bool) -> AsyncIterator[Optional[dict]]:
     """Task snapshot, then updates until the run settles or the stream time limit passes.
 
-    ATLAS exposes a run's reply only when it completes, so there are no partial
-    artifact chunks: the final reply arrives as one ``lastChunk`` artifact update
-    just before the closing status update. ``None`` is a keepalive tick.
+    With a token source the reply arrives as ``artifactUpdate`` chunks while the
+    run is still working (see ``_finish_events``); otherwise ATLAS exposes the
+    reply only when the run completes, and it arrives as one artifact just before
+    the closing status update. ``None`` is a keepalive tick.
     """
     yield {"task": _project(run, alias, include)}
-    seen = run.get("status")
-    started = last_event = time.monotonic()
-    while run.get("status") not in SETTLED_RUN_STATES:
-        now = time.monotonic()
-        if now - started >= backend.stream_timeout:
-            return
-        await asyncio.sleep(backend.poll_interval)
-        run = await _read_run(backend, run["run_id"])
-        if run.get("status") != seen:
-            seen = run.get("status")
-            last_event = time.monotonic()
-            for event in _transition_events(run, alias, include):
-                yield event
-        elif time.monotonic() - last_event >= backend.keepalive_interval:
-            last_event = time.monotonic()
-            yield None
+    feed = None
+    if include and backend.token_source is not None and run.get("status") not in SETTLED_RUN_STATES:
+        candidate = TokenFeed()
+        if candidate.attach(backend.token_source, run["run_id"]):
+            feed = candidate
+    context = _context_for(run, alias)
+    try:
+        seen = run.get("status")
+        started = last_event = time.monotonic()
+        next_poll = started + backend.poll_interval
+        while run.get("status") not in SETTLED_RUN_STATES:
+            now = time.monotonic()
+            if now - started >= backend.stream_timeout:
+                return
+            wait = max(0.0, next_poll - now)
+            if feed is not None:
+                if await feed.wait(wait) and backend.chunk_interval:
+                    await asyncio.sleep(backend.chunk_interval)  # let a burst coalesce
+                chunk = feed.drain()
+                if chunk is not None:
+                    last_event = time.monotonic()
+                    yield _chunk_event(run, context, chunk)
+                if time.monotonic() < next_poll:
+                    continue
+            else:
+                await asyncio.sleep(wait)
+            next_poll = time.monotonic() + backend.poll_interval
+            run = await _read_run(backend, run["run_id"])
+            if run.get("status") != seen:
+                seen = run.get("status")
+                last_event = time.monotonic()
+                if feed is not None and seen in SETTLED_RUN_STATES:
+                    chunk = feed.drain()  # tokens that arrived while the status was read
+                    if chunk is not None:
+                        yield _chunk_event(run, context, chunk)
+                    events = _finish_events(run, alias, include, feed)
+                else:
+                    events = _transition_events(run, alias, include)
+                for event in events:
+                    yield event
+            elif time.monotonic() - last_event >= backend.keepalive_interval:
+                last_event = time.monotonic()
+                yield None
+    finally:
+        if feed is not None:
+            feed.close()
 
 
 async def _send_streaming(params: Any, peer: Peer, backend: Backend):
@@ -1050,6 +1126,17 @@ def _not_found() -> JSONResponse:
 _LIMITER = RateLimiter()
 
 
+def registry_token_source(run_id: str, listener: Callable[[str, bool, bool], None]):
+    """(open token segment, unsubscribe) for a live run on this replica, else None."""
+    from atlas.application.chat.runs.registry import get_run_registry
+
+    registry = get_run_registry()
+    record = registry.get(run_id)
+    if record is None or record.is_terminal:
+        return None
+    return record.stream.text(), registry.add_token_listener(run_id, listener)
+
+
 def default_backend(factory: Any, settings: Any) -> Backend:
     from atlas.application.chat.runs.commands import cancel_api_run_addressed
     from atlas.application.chat.runs.external_runs import (
@@ -1076,6 +1163,7 @@ def default_backend(factory: Any, settings: Any) -> Backend:
         max_streams=int(getattr(settings, "a2a_max_streams_per_peer", 4) or 0),
         stream_timeout=max(1.0, min(float(getattr(settings, "a2a_stream_max_seconds", 600) or 600),
                                     3600.0)),
+        token_source=registry_token_source if getattr(settings, "a2a_stream_tokens", True) else None,
         push=PushPolicy(allowed_hosts=parse_allowed_hosts(
             getattr(settings, "a2a_push_allowed_hosts", None))),
         max_part_bytes=int(getattr(settings, "a2a_max_part_bytes", DEFAULT_MAX_PART_BYTES)

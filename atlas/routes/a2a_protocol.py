@@ -92,6 +92,11 @@ def project_status(
     return status
 
 
+def reply_artifact_id(run_id: str) -> str:
+    """The id of a run's reply artifact: stable, so streamed chunks and the final artifact agree."""
+    return str(uuid5(NAMESPACE_URL, f"atlas:run:{run_id}:reply"))
+
+
 def project_artifact(run: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     """The final-reply artifact of a completed run, else None."""
     truncated = _RESULT_READY.get(run.get("result_status"))
@@ -100,7 +105,7 @@ def project_artifact(run: Mapping[str, Any]) -> Optional[dict[str, Any]]:
             or not isinstance(result, str) or not result):
         return None
     artifact: dict[str, Any] = {
-        "artifactId": str(uuid5(NAMESPACE_URL, f"atlas:run:{run['run_id']}:reply")),
+        "artifactId": reply_artifact_id(run["run_id"]),
         "name": "Final reply",
         "parts": [{"text": result}],
     }

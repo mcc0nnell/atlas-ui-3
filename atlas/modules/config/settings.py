@@ -1109,6 +1109,14 @@ class AppSettings(BaseSettings):
         description="Largest decoded A2A file part or serialized data part accepted per part.",
         validation_alias=AliasChoices("A2A_MAX_PART_BYTES"),
     )
+    a2a_stream_tokens: bool = Field(
+        True,
+        description=(
+            "Stream a run's reply to A2A streaming clients as it is generated "
+            "(artifact chunks). Off: the reply arrives once, when the run completes."
+        ),
+        validation_alias=AliasChoices("A2A_STREAM_TOKENS"),
+    )
     a2a_push_allowed_hosts: Optional[str] = Field(
         default=None,
         description=(

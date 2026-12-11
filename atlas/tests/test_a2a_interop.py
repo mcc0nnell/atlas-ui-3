@@ -22,7 +22,7 @@ from atlas.tests.test_a2a_routes import (  # noqa: E402
 )
 
 
-def _app(tmp_path, runs):
+def _app(tmp_path, runs, tokens=None):
     from fastapi import FastAPI
 
     peers = tmp_path / "peers.json"
@@ -40,7 +40,8 @@ def _app(tmp_path, runs):
     app.dependency_overrides[a2a_routes.get_backend_builder] = lambda: (
         lambda f, s: a2a_routes.Backend(get_run=runs.get_run, launch=runs.launch,
                                         follow_up=runs.follow_up, cancel=runs.cancel,
-                                        store=store, blocking_timeout=2, poll_interval=0))
+                                        store=store, blocking_timeout=2, poll_interval=0, chunk_interval=0,
+                                        token_source=tokens.source if tokens else None))
     return app
 
 
@@ -94,3 +95,38 @@ async def test_sdk_client_streams_a_message(tmp_path):
     text = "".join(str(e) for e in events)
     assert "reply run-1" in text
     assert "TASK_STATE_COMPLETED" in text
+
+
+async def test_sdk_client_receives_the_reply_as_several_artifact_chunks(tmp_path):
+    from a2a.client import ClientConfig
+    from a2a.client.client_factory import create_client
+    from a2a.types import Message, Part, Role, SendMessageRequest
+
+    from atlas.tests.test_a2a_tokens import FakeTokens, Scripted, complete
+
+    tokens = FakeTokens()
+    runs = Scripted(tokens)
+    runs.script = [
+        lambda rid, run: tokens.emit(rid, "Streaming ", first=True),
+        lambda rid, run: tokens.emit(rid, "works "),
+        lambda rid, run: (tokens.emit(rid, "end to end."), tokens.emit(rid, "", last=True),
+                          complete(run, "Streaming works end to end.")),
+    ]
+    transport = httpx.ASGITransport(app=_app(tmp_path, runs, tokens))
+    async with httpx.AsyncClient(transport=transport, base_url="https://atlas.test",
+                                 headers={"Authorization": f"Bearer {TOKEN_A}"}) as http:
+        card = await A2ACardResolver(http, "https://atlas.test").get_agent_card()
+        client = await create_client(
+            card, client_config=ClientConfig(httpx_client=http, streaming=True))
+        request = SendMessageRequest(message=Message(
+            role=Role.ROLE_USER, message_id="interop-chunks", parts=[Part(text="go")]))
+        events = [event async for event in client.send_message(request)]
+    updates = []
+    for event in events:
+        candidate = event[0] if isinstance(event, tuple) else event
+        if hasattr(candidate, "HasField") and candidate.HasField("artifact_update"):
+            updates.append(candidate.artifact_update)
+    assert len(updates) >= 3, events
+    assert "".join(u.artifact.parts[0].text for u in updates) == "Streaming works end to end."
+    assert updates[-1].last_chunk and any(u.append for u in updates)
+    assert len({u.artifact.artifact_id for u in updates}) == 1
