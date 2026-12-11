@@ -1109,6 +1109,14 @@ class AppSettings(BaseSettings):
         description="Largest decoded A2A file part or serialized data part accepted per part.",
         validation_alias=AliasChoices("A2A_MAX_PART_BYTES"),
     )
+    a2a_push_allowed_hosts: Optional[str] = Field(
+        default=None,
+        description=(
+            "Comma-separated hostnames that A2A push-notification callbacks may target "
+            "(exact match). Push is off when unset."
+        ),
+        validation_alias=AliasChoices("A2A_PUSH_ALLOWED_HOSTS"),
+    )
     tool_approval_timeout_seconds: int = Field(
         300,
         ge=0,
