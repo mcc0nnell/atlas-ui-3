@@ -164,14 +164,18 @@ describe('visual viewport height utilities', () => {
 
   it('publishes offset-only scroll events and clears the offset on cleanup', async () => {
     const listeners = new Map()
-    const viewport = { height: 420, offsetTop: 0, scale: 1,
+    const viewport = {
+      height: 420,
+      offsetTop: 0,
+      scale: 1,
       addEventListener: vi.fn((event, handler) => listeners.set(event, handler)),
-      removeEventListener: vi.fn() }
+      removeEventListener: vi.fn(),
+    }
     setVisualViewport(viewport)
     const cleanup = watchAppViewportHeight()
     viewport.offsetTop = 180
     listeners.get('scroll')()
-    await new Promise(resolve => requestAnimationFrame(resolve))
+    await new Promise((resolve) => requestAnimationFrame(resolve))
     expect(readVar()).toBe('420px')
     expect(document.documentElement.style.getPropertyValue(APP_VIEWPORT_TOP_VAR)).toBe('180px')
     cleanup()

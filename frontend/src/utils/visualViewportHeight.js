@@ -6,6 +6,13 @@ export const APP_VIEWPORT_TOP_VAR = '--app-viewport-top'
 // collapse the layout on every pan frame, so fall back to the layout viewport.
 const ZOOM_THRESHOLD = 1.01
 
+const getCurrentViewportTop = () => {
+  const viewport = window.visualViewport
+  if (!viewport || viewport.scale > ZOOM_THRESHOLD) return 0
+  const offset = viewport.offsetTop
+  return Number.isFinite(offset) ? Math.max(0, offset) : 0
+}
+
 const getCurrentViewportHeight = () => {
   if (typeof window === 'undefined') return null
   const viewport = window.visualViewport
@@ -30,10 +37,7 @@ export const updateAppViewportHeight = () => {
 
   // Safari can pan its visual viewport on input focus without changing height.
   // Track that offset independently so the mobile shell stays in view.
-  const viewport = window.visualViewport
-  const offset = viewport && !(viewport.scale > ZOOM_THRESHOLD)
-    ? viewport.offsetTop : 0
-  const top = `${Math.round(Number.isFinite(offset) ? Math.max(0, offset) : 0)}px`
+  const top = `${Math.round(getCurrentViewportTop())}px`
   if (root.style.getPropertyValue(APP_VIEWPORT_TOP_VAR) !== top) {
     root.style.setProperty(APP_VIEWPORT_TOP_VAR, top)
   }
@@ -67,8 +71,8 @@ export const watchAppViewportHeight = () => {
     window.removeEventListener('orientationchange', updateAppViewportHeight)
     viewport?.removeEventListener('resize', updateAppViewportHeight)
     viewport?.removeEventListener('scroll', scheduleUpdate)
-    // Drop the variable so the `var(..., 100vh)` fallback is reachable again
-    // instead of leaving a keyboard-shrunk height frozen on the document.
+    // Drop both variables so the CSS fallbacks are reachable again instead
+    // of leaving the keyboard-shrunk height or pan offset on the document.
     document.documentElement.style.removeProperty(APP_VIEWPORT_HEIGHT_VAR)
     document.documentElement.style.removeProperty(APP_VIEWPORT_TOP_VAR)
   }
