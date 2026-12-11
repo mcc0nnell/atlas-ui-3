@@ -1102,6 +1102,13 @@ class AppSettings(BaseSettings):
         description="How long one A2A SSE stream stays open; the run is not cancelled when it ends.",
         validation_alias=AliasChoices("A2A_STREAM_MAX_SECONDS"),
     )
+    a2a_max_part_bytes: int = Field(
+        65536,
+        ge=1024,
+        le=1048576,
+        description="Largest decoded A2A file part or serialized data part accepted per part.",
+        validation_alias=AliasChoices("A2A_MAX_PART_BYTES"),
+    )
     tool_approval_timeout_seconds: int = Field(
         300,
         ge=0,

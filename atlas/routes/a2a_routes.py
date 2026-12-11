@@ -37,6 +37,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from atlas.core.agent_runs_paths import A2A_CARD_PATH, A2A_RPC_PATH
 from atlas.routes.a2a_protocol import (
+    ACCEPTED_INPUT_MODES,
+    DEFAULT_MAX_PART_BYTES,
     PROTOCOL_VERSION,
     SETTLED_RUN_STATES,
     TERMINAL_RUN_STATES,
@@ -288,7 +290,7 @@ def agent_card(endpoint: str, version: str, *, allow_http: bool = False,
         }],
         "capabilities": {"streaming": True, "pushNotifications": False,
                          "extendedAgentCard": False},
-        "defaultInputModes": ["text/plain"],
+        "defaultInputModes": list(ACCEPTED_INPUT_MODES),
         "defaultOutputModes": ["text/plain"],
         "securitySchemes": {"peerBearer": {
             "httpAuthSecurityScheme": {"scheme": "Bearer"},
@@ -336,6 +338,7 @@ class Backend:
     blocking_timeout: float = 60.0
     poll_interval: float = 0.5
     stream_timeout: float = 600.0
+    max_part_bytes: int = DEFAULT_MAX_PART_BYTES
     keepalive_interval: float = 15.0
 
 
@@ -446,7 +449,7 @@ async def _admit(params: Any, peer: Peer, backend: Backend) -> _Admitted:
             or history_length < 0):
         raise RpcError(INVALID_PARAMS, "Invalid configuration")
     try:
-        msg = parse_message(params.get("message"))
+        msg = parse_message(params.get("message"), max_part_bytes=backend.max_part_bytes)
     except ContentTypeError as exc:
         raise RpcError(CONTENT_TYPE_NOT_SUPPORTED, str(exc)) from exc
     except ValueError as exc:
@@ -495,7 +498,7 @@ async def _admit(params: Any, peer: Peer, backend: Backend) -> _Admitted:
             raise RpcError(INTERNAL, "Internal error")
         store.record(peer, task_id=run_id, alias=alias,
                      conversation_id=str(handle.get("conversation_id") or ""),
-                     message_id=msg["message_id"], text=msg["text"])
+                     message_id=msg["message_id"], text=msg["summary"])
         logger.info("A2A peer %s started task %s", peer.name, run_id)
     return _Admitted(run_id, alias, True, return_immediately, history_length, snapshot=handle)
 
@@ -836,6 +839,8 @@ def default_backend(factory: Any, settings: Any) -> Backend:
         blocking_timeout=max(0.0, min(timeout, 600.0)),
         stream_timeout=max(1.0, min(float(getattr(settings, "a2a_stream_max_seconds", 600) or 600),
                                     3600.0)),
+        max_part_bytes=int(getattr(settings, "a2a_max_part_bytes", DEFAULT_MAX_PART_BYTES)
+                           or DEFAULT_MAX_PART_BYTES),
     )
 
 

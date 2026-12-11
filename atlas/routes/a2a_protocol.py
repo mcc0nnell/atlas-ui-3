@@ -5,6 +5,10 @@ The caller must authorize the run before invoking the projection.
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import json
+import re
 from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
 from uuid import NAMESPACE_URL, uuid5
@@ -28,7 +32,14 @@ _STATUS_NOTES = {
     "TASK_STATE_FAILED": "The ATLAS run failed.",
 }
 _RESULT_READY = {"available": False, "available_truncated": True}
-_TEXT_PART_KEYS = {"text", "mediaType", "metadata"}
+_PART_KEYS = {"text", "raw", "url", "data", "filename", "mediaType", "metadata"}
+_PART_CONTENT = ("text", "raw", "url", "data")
+DEFAULT_MAX_PART_BYTES = 64 * 1024
+MAX_PROMPT_TEXT = 16000
+# Media types ATLAS can read as text. Everything else (images, PDFs, archives,
+# unknown) is refused: the agent run takes a text prompt only.
+ACCEPTED_INPUT_MODES = ["text/plain", "text/markdown", "text/csv", "application/json",
+                        "application/xml", "application/yaml"]
 _MESSAGE_KEYS = {
     "messageId", "role", "parts", "contextId", "taskId", "metadata",
     "extensions", "referenceTaskIds",
@@ -170,11 +181,84 @@ def _check_id(value: Any, what: str) -> Optional[str]:
     return value
 
 
-def parse_message(message: Any) -> dict[str, Any]:
-    """Validate a text-only user Message; returns id, text, taskId, contextId.
+def _media_type(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Invalid media type")
+    return value.split(";", 1)[0].strip().lower() or None
 
-    Identity, workspace, model, and authorization must come from the trusted
-    caller context, never from message fields or metadata (metadata is ignored).
+
+def _text_like(media: Optional[str]) -> bool:
+    return media is not None and (
+        media.startswith("text/") or media in {
+            "application/json", "application/xml", "application/yaml", "application/x-yaml"}
+        or media.endswith(("+json", "+xml")))
+
+
+def _safe_name(value: Any) -> str:
+    if value is None:
+        return "unnamed"
+    if not isinstance(value, str):
+        raise ValueError("Invalid filename")
+    return re.sub(r"[^A-Za-z0-9._ -]", "_", value)[:100] or "unnamed"
+
+
+def _parse_part(part: Any, max_part_bytes: int) -> tuple[str, str]:
+    """(prompt text, history summary) for one part."""
+    if not isinstance(part, dict) or set(part) - _PART_KEYS:
+        raise ContentTypeError("Unsupported part")
+    present = [key for key in _PART_CONTENT if key in part]
+    if len(present) != 1:
+        raise ValueError("A part carries exactly one of text, raw, url or data")
+    kind = present[0]
+    media = _media_type(part.get("mediaType"))
+    if kind == "text":
+        if media not in (None, "text/plain"):
+            raise ContentTypeError("Only text/plain parts are supported")
+        if not isinstance(part["text"], str):
+            raise ValueError("Invalid text part")
+        return part["text"], part["text"]
+    if kind == "url":
+        # ATLAS never fetches a peer-supplied URL.
+        raise ContentTypeError("URL parts are not supported; send the content inline")
+    if kind == "data":
+        if media not in (None, "application/json"):
+            raise ContentTypeError("Data parts are application/json")
+        try:
+            body = json.dumps(part["data"], sort_keys=True, indent=2, ensure_ascii=False,
+                              allow_nan=False)
+        except (TypeError, ValueError):
+            raise ValueError("Invalid data part") from None
+        size = len(body.encode("utf-8"))
+        if size > max_part_bytes:
+            raise ValueError(f"Data part exceeds the {max_part_bytes} byte limit")
+        return (f"[Attached JSON data]\n{body}\n[End of attached data]",
+                f"[attached JSON data, {size} bytes]")
+    name = _safe_name(part.get("filename"))
+    if not _text_like(media):
+        raise ContentTypeError("Only text-like file parts are supported")
+    raw = part["raw"]
+    if not isinstance(raw, str) or len(raw) > max_part_bytes * 4 // 3 + 8:
+        raise ValueError(f"File part exceeds the {max_part_bytes} byte limit")
+    try:
+        content = base64.b64decode(raw, validate=True)
+        text = content.decode("utf-8")
+    except (binascii.Error, ValueError):
+        raise ValueError("File part is not base64-encoded UTF-8 text") from None
+    if len(content) > max_part_bytes:
+        raise ValueError(f"File part exceeds the {max_part_bytes} byte limit")
+    return (f'[Attached file "{name}" ({media})]\n{text}\n[End of attached file]',
+            f"[attached file {name} ({media}, {len(content)} bytes)]")
+
+
+def parse_message(message: Any, *, max_part_bytes: int = DEFAULT_MAX_PART_BYTES) -> dict[str, Any]:
+    """Validate a user Message; returns id, prompt text, history summary, taskId, contextId.
+
+    Text parts are used as is; text-like file parts and data parts are inlined
+    as labelled text. Identity, workspace, model, and authorization must come
+    from the trusted caller context, never from message fields or metadata
+    (metadata is ignored).
     """
     if not isinstance(message, dict) or message.get("role") != "ROLE_USER":
         raise ValueError("Expected a user message")
@@ -185,22 +269,19 @@ def parse_message(message: Any) -> dict[str, Any]:
         raise ValueError("Invalid message identifier")
     parts = message.get("parts")
     if not isinstance(parts, list) or not 1 <= len(parts) <= 64:
-        raise ValueError("Expected text parts")
-    texts = []
+        raise ValueError("Expected message parts")
+    texts, summaries = [], []
     for part in parts:
-        if not isinstance(part, dict) or "text" not in part or set(part) - _TEXT_PART_KEYS:
-            raise ContentTypeError("Only plain text parts are supported")
-        if part.get("mediaType", "text/plain") != "text/plain":
-            raise ContentTypeError("Only text/plain parts are supported")
-        if not isinstance(part["text"], str):
-            raise ValueError("Invalid text part")
-        texts.append(part["text"])
+        text, summary = _parse_part(part, max_part_bytes)
+        texts.append(text)
+        summaries.append(summary)
     text = "\n".join(texts)
-    if not text.strip() or len(text) > 16000:
+    if not text.strip() or len(text) > MAX_PROMPT_TEXT:
         raise ValueError("Invalid message length")
     return {
         "message_id": message_id,
         "text": text,
+        "summary": "\n".join(summaries),
         "task_id": _check_id(message.get("taskId"), "task identifier"),
         "context_id": _check_id(message.get("contextId"), "context identifier"),
     }

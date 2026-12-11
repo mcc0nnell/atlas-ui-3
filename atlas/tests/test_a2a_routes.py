@@ -171,7 +171,8 @@ async def test_card_advertises_only_what_is_built(client_for):
         "protocolVersion": "1.0"}]
     assert card["capabilities"] == {"streaming": True, "pushNotifications": False,
                                     "extendedAgentCard": False}
-    assert card["defaultInputModes"] == card["defaultOutputModes"] == ["text/plain"]
+    assert card["defaultInputModes"][0] == "text/plain"
+    assert card["defaultOutputModes"] == ["text/plain"]
     assert card["securityRequirements"] == [{"schemes": {"peerBearer": {"list": []}}}]
 
 
