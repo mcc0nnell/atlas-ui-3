@@ -3,6 +3,7 @@ import { useChat } from '../contexts/ChatContext'
 import { useToast } from './ui/toastContext'
 import { approvalReason, resolveAutoApproved } from '../utils/toolApproval'
 import { FOCUS_RING } from '../utils/focusRing'
+import ToolNameLabel from './ToolNameLabel'
 
 // Inline tool-approval prompt rendered as a chat message. Extracted from
 // Message.jsx. `compact` (default true) renders the dense single-line row added
@@ -88,9 +89,19 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
     // Do not auto-send again in either case.
     if (typeof message.auto_approved === 'boolean') return
     if (autoApprovalSentRef.current) return
-    if (settings?.autoApproveTools && !message.admin_required && message.status === 'pending') {
+    // Same rule as clientMayAutoApprove, spelled out so the effect's
+    // dependencies stay checkable. `auto_approvable: false` is a request the
+    // server kept on the gate on purpose (hook escalation, launched child).
+    if (settings?.autoApproveTools && !message.admin_required && message.auto_approvable !== false && message.status === 'pending') {
       const timer = setTimeout(() => {
         if (autoApprovalSentRef.current) return
+        // Another tab may have persisted Off after this row rendered.
+        try {
+          const saved = JSON.parse(localStorage.getItem('chatui-settings') || 'null')
+          if (saved && saved.autoApproveTools === false) return
+        } catch {
+          // Unreadable storage: keep this tab's value.
+        }
         // Only record a successful auto-approve once the server has actually
         // been told. `sendApprovalResponse` returns false when the WebSocket
         // isn't open; persisting `auto_approved: true` before the send would
@@ -124,7 +135,7 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
       }, 100)
       return () => clearTimeout(timer)
     }
-  }, [settings?.autoApproveTools, message.admin_required, message.status, message.auto_approved, message.tool_call_id, message.arguments, message.run_id, message.conversation_id, message.invocation_id, message.step, sendApprovalResponse, updateToolResult])
+  }, [settings?.autoApproveTools, message.admin_required, message.auto_approvable, message.status, message.auto_approved, message.tool_call_id, message.arguments, message.run_id, message.conversation_id, message.invocation_id, message.step, sendApprovalResponse, updateToolResult])
 
   const handleApprove = () => {
     if (resolvedStatus !== 'pending') return
@@ -217,11 +228,11 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
         <div className="text-gray-200">
           <div className="flex items-center gap-2 mb-2">
             <span className={`px-2 py-1 rounded text-xs font-medium ${
-              isRejected ? 'bg-red-600' : 'bg-green-600'
+              isRejected ? 'bg-red-600 text-white' : 'bg-green-700 text-white'
             }`}>
               {settledLabel}
             </span>
-            <span className="font-medium">{message.tool_name}</span>
+            <ToolNameLabel toolName={message.tool_name} className="font-medium" />
           </div>
           {isRejected && resolvedReason && (
             <div className="text-sm text-gray-400">Reason: {resolvedReason}</div>
@@ -233,10 +244,10 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
     return (
       <div className="text-gray-200">
         <div className="flex items-center gap-2 mb-3">
-          <span className="px-2 py-1 rounded text-xs font-medium bg-yellow-600">
+          <span className="px-2 py-1 rounded text-xs font-medium bg-yellow-600 text-black">
             APPROVAL REQUIRED
           </span>
-          <span className="font-medium">{message.tool_name}</span>
+          <ToolNameLabel toolName={message.tool_name} className="font-medium" />
         </div>
         <p className="text-xs text-gray-400 -mt-2 mb-3">{approvalReason(message, settings)}</p>
 
@@ -246,7 +257,7 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
             <button
               type="button"
               onClick={toggleCollapsed}
-              className={`w-full text-left text-sm font-semibold text-yellow-400 mb-2 flex items-center gap-2 hover:text-yellow-300 transition-colors rounded ${FOCUS_RING}`}
+              className={`w-full text-left text-sm font-semibold atlas-fg-warning mb-2 flex items-center gap-2 hover:underline rounded ${FOCUS_RING}`}
               aria-expanded={isExpanded}
             >
               <span aria-hidden="true" className={`transform transition-transform duration-200 ${isExpanded ? 'rotate-90' : 'rotate-0'}`}>
@@ -321,11 +332,11 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
     return (
       <div className="text-gray-200 flex items-center gap-2 flex-wrap">
         <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
-          isRejected ? 'bg-red-600' : 'bg-green-600'
+          isRejected ? 'bg-red-600 text-white' : 'bg-green-700 text-white'
         }`}>
           {settledLabel}
         </span>
-        <span className="font-medium text-sm">{message.tool_name}</span>
+        <ToolNameLabel toolName={message.tool_name} className="font-medium text-sm" />
         {isRejected && resolvedReason && (
           <span className="text-sm text-gray-400">— {resolvedReason}</span>
         )}
@@ -342,18 +353,18 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
         <button
           type="button"
           onClick={toggleCollapsed}
-          className={`flex items-center gap-2 text-left hover:text-white transition-colors cursor-pointer rounded ${FOCUS_RING}`}
+          className={`flex items-center gap-2 text-left hover:text-gray-50 transition-colors cursor-pointer rounded ${FOCUS_RING}`}
           aria-expanded={isExpanded}
         >
-          <span aria-hidden="true" className={`text-gray-500 text-xs transform transition-transform duration-200 ${isExpanded ? 'rotate-90' : 'rotate-0'}`}>
+          <span aria-hidden="true" className={`text-gray-400 text-xs transform transition-transform duration-200 ${isExpanded ? 'rotate-90' : 'rotate-0'}`}>
             ▶
           </span>
-          <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-yellow-600">
+          <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-yellow-600 text-black">
             APPROVAL REQUIRED
           </span>
-          <span className="font-medium text-sm">{message.tool_name}</span>
+          <ToolNameLabel toolName={message.tool_name} className="font-medium text-sm" />
           {!isExpanded && argCount > 0 && (
-            <span className="text-gray-500 text-xs">· {argCount} param{argCount !== 1 ? 's' : ''}</span>
+            <span className="text-gray-400 text-xs">· {argCount} param{argCount !== 1 ? 's' : ''}</span>
           )}
         </button>
       </div>
@@ -367,7 +378,7 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
       {isExpanded && (
         <div className="mt-2 ml-5 border-l-2 border-yellow-500 pl-3">
           <div className="flex items-center justify-between mb-1">
-            <div className="text-xs font-semibold text-yellow-400">Input Arguments</div>
+            <div className="text-xs font-semibold atlas-fg-warning">Input Arguments</div>
             {/* Hide the edit affordance when the server disallows edits — any
                 edits would be ignored server-side, so showing it is misleading. */}
             {message.allow_edit !== false && (

@@ -1,6 +1,7 @@
 """Tools mode runner - handles LLM calls with tool execution."""
 
 import logging
+from contextlib import aclosing
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from atlas.domain.chat.citation_register import (
@@ -14,6 +15,7 @@ from atlas.domain.errors import (
     LLMBudgetExceededError,
     LLMMalformedToolCallError,
 )
+from atlas.domain.messages.message_time import strip_message_time
 from atlas.domain.messages.models import (
     AGENT_TOOL_DIGEST_KEY,
     Message,
@@ -21,6 +23,7 @@ from atlas.domain.messages.models import (
     ToolResult,
 )
 from atlas.domain.sessions.models import Session
+from atlas.domain.team_prompt import is_team_prompt_message
 from atlas.interfaces.events import EventPublisher
 from atlas.interfaces.llm import LLMProtocol, LLMResponse
 from atlas.interfaces.tools import ToolManagerProtocol
@@ -137,15 +140,16 @@ class ToolsModeRunner:
                 temperature=temperature, user_email=user_email,
             )
 
-            async for item in stream:
-                if isinstance(item, str):
-                    await self.event_publisher.publish_token_stream(
-                        token=item, is_first=is_first, is_last=False,
-                    )
-                    accumulated_content += item
-                    is_first = False
-                elif isinstance(item, LLMResponse):
-                    final_llm_response = item
+            async with aclosing(stream):
+                async for item in stream:
+                    if isinstance(item, str):
+                        await self.event_publisher.publish_token_stream(
+                            token=item, is_first=is_first, is_last=False,
+                        )
+                        accumulated_content += item
+                        is_first = False
+                    elif isinstance(item, LLMResponse):
+                        final_llm_response = item
         except Exception as exc:
             if not isinstance(exc, LLMBudgetExceededError):
                 logger.error("Streaming tools error: %s", exc)
@@ -300,11 +304,11 @@ class ToolsModeRunner:
                 # Append the assistant message with tool_calls as plain dicts so they
                 # round-trip to the next LLM call (streaming yields SimpleNamespace
                 # objects, which serialize to an empty array and get rejected).
-                messages.append({
-                    "role": "assistant",
-                    "content": current_response.content,
-                    "tool_calls": [self._tool_call_dict(tc) for tc in tool_calls],
-                })
+                # The model's reasoning rides along so reasoning models that
+                # require it back accept the next call (issue #1230).
+                messages.append(current_response.assistant_message(
+                    [self._tool_call_dict(tc) for tc in tool_calls],
+                ))
 
                 def _is_fresh(tc) -> bool:
                     signature = self._tool_call_signature(tc)
@@ -579,14 +583,20 @@ class ToolsModeRunner:
         # #909) carry a list of content blocks, and the prompt provider's
         # ``user_question.strip()`` would raise on those, silently dropping
         # the configured synthesis prompt.
+        # The team-prompt block (issue #1169) is a user-role message but not
+        # the user's question: it must never be echoed into this system
+        # message.
         user_question = ""
         for m in reversed(messages):
             if (
                 m.get("role") == "user"
                 and isinstance(m.get("content"), str)
                 and m.get("content")
+                and not is_team_prompt_message(m)
             ):
-                user_question = m["content"]
+                # Without the <message_time> tag (issue #1275): the
+                # synthesis prompt quotes the user's own words.
+                user_question = strip_message_time(m["content"])
                 break
 
         synthesis_messages = list(messages)
@@ -730,15 +740,16 @@ class ToolsModeRunner:
                 model, messages, tools_schema, "auto",
                 temperature=temperature, user_email=user_email,
             )
-            async for item in stream:
-                if isinstance(item, str):
-                    await self.event_publisher.publish_token_stream(
-                        token=item, is_first=is_first, is_last=False,
-                    )
-                    accumulated += item
-                    is_first = False
-                elif isinstance(item, LLMResponse):
-                    response = item
+            async with aclosing(stream):
+                async for item in stream:
+                    if isinstance(item, str):
+                        await self.event_publisher.publish_token_stream(
+                            token=item, is_first=is_first, is_last=False,
+                        )
+                        accumulated += item
+                        is_first = False
+                    elif isinstance(item, LLMResponse):
+                        response = item
         except Exception as exc:
             if not isinstance(exc, LLMBudgetExceededError):
                 logger.error("Streaming tools continuation error: %s", exc)

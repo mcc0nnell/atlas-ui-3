@@ -2,6 +2,7 @@
 
 import { isCanvasTool } from '../../constants/atlasTools'
 import { isOpenLegacyRow, isSleepTool, toolStatusFromEvent } from '../../utils/executionState'
+import { interruptedRunNotice } from '../../utils/interruptedRunNotice'
 
 function withIdentity(message, data) {
   const next = { ...message }
@@ -62,6 +63,75 @@ function sameToolStart(row, data) {
   if (data.invocation_id || row.invocation_id) return false
   // Bare: only an open row is this call. A finished call_0 is an earlier turn's.
   return isOpenLegacyRow(row) && !!data.tool_call_id && row.tool_call_id === data.tool_call_id
+}
+
+// The document a canvas frame is carrying. A string is kept as written.
+// Structured content is JSON, matching the stored artifact.
+function canvasFrameText(data) {
+  const raw = data.type === 'canvas_content'
+    ? data.content
+    : (data.arguments && typeof data.arguments === 'object' ? data.arguments.content : undefined)
+  if (typeof raw === 'string') return raw
+  if (raw == null) return ''
+  try { return JSON.stringify(raw) } catch { return String(raw) }
+}
+
+// An identified canvas write. A tracked run matches on invocation id, so a
+// reused call_0 is a new document. A bare id matches only the open write:
+// a finished call_0 belongs to an earlier one.
+function sameCanvasArtifact(row, data) {
+  if (!row || row.type !== 'canvas_artifact') return false
+  if (data.invocation_id && row.invocation_id) return row.invocation_id === data.invocation_id
+  if (data.invocation_id || row.invocation_id) return false
+  if (!data.tool_call_id || row.tool_call_id !== data.tool_call_id) return false
+  return row.status === 'calling' || row.status === 'in_progress'
+}
+
+function nextCanvasSeq(list) {
+  let max = 0
+  for (const msg of list) {
+    if (msg && typeof msg.canvas_seq === 'number' && msg.canvas_seq > max) max = msg.canvas_seq
+  }
+  return max + 1
+}
+
+// Hidden transcript row for a local save. The panel state is not serialized;
+// IndexedDB writes messages, and this row is what a reopen restores.
+function upsertCanvasArtifact(prev, data, text, status) {
+  const list = Array.isArray(prev) ? prev : []
+  const index = list.findIndex(msg => sameCanvasArtifact(msg, data))
+  if (index === -1) {
+    if (!text) return list
+    return list.concat(withIdentity({
+      role: 'system',
+      content: 'Canvas artifact',
+      type: 'canvas_artifact',
+      artifact_id: data.invocation_id || data.tool_call_id,
+      tool_call_id: data.tool_call_id,
+      tool_name: data.tool_name || 'atlas_canvas',
+      canvas_content: text,
+      status: status || 'calling',
+      canvas_seq: nextCanvasSeq(list),
+      timestamp: new Date().toISOString(),
+    }, data))
+  }
+  return list.map((msg, i) => {
+    if (i !== index) return msg
+    const next = { ...msg }
+    if (text) {
+      next.canvas_content = text
+      next.canvas_seq = nextCanvasSeq(list)
+    }
+    if (status) next.status = status
+    if (data.tool_name && !next.tool_name) next.tool_name = data.tool_name
+    return next
+  })
+}
+
+function noteCanvasArtifact(mapMessages, data, text, status) {
+  if (typeof mapMessages !== 'function') return
+  if (!data.tool_call_id && !data.invocation_id) return
+  mapMessages(prev => upsertCanvasArtifact(prev, data, text, status))
 }
 
 // Existence check and append are one reducer update. A flag set inside
@@ -169,6 +239,7 @@ export function cleanupStreamState() {
  * @param {Function} [deps.setCanvasFiles] - Set canvas file list.
  * @param {Function} [deps.setCurrentCanvasFileIndex] - Set active canvas file index.
  * @param {Function} [deps.setCustomUIContent] - Set custom UI injection content.
+ * @param {Function} [deps.settleCanvasDocument] - Close (or drop, on failure) the canvas history entry of a finished canvas write (issue #1297).
  * @param {Function} [deps.setIsCanvasOpen] - Toggle canvas panel visibility.
  * @param {Function} [deps.setSessionFiles] - Set session file metadata.
  * @param {Function} [deps.getFileType] - Get file type from filename extension.
@@ -183,10 +254,44 @@ export function cleanupStreamState() {
  * @param {Function} [deps.getVisibleConversationId] - Returns the conversation currently on screen, used to route background run events (issue #884).
  * @param {Function} [deps.onRunStatus] - Receives run lifecycle frames (run_started / run_status / runs_snapshot).
  * @param {Function} [deps.onConversationSaved] - Called with the id when the conversation on screen is persisted.
+ * @param {Function} [deps.onPromptPinState] - Called with a frame carrying the stored team-prompt pin and its revision (issue #1169).
  * @param {Function} [deps.onContextUsage] - Receives `context_usage` estimates (issue #877).
  * @param {Function} [deps.onContextCompaction] - Receives `context_compaction` progress frames (issue #877).
  * @returns {Function} A handler function that processes incoming WebSocket messages.
  */
+// Runs that need no interruption notice: one already shown, and one seen to
+// finish. A run that completed and is then fenced while its final snapshot is
+// written (issue #1128) delivered its answer and saved it. Module level because
+// the handler is rebuilt on re-render, between the two frames.
+const announcedRuns = new Set()
+const MAX_ANNOUNCED_RUNS = 500
+
+// The newest live run of each conversation, so a late fence frame for an older
+// run does not clear the indicators of a newer one.
+const liveRunByConversation = new Map()
+
+export function resetInterruptedRunNotices() {
+  announcedRuns.clear()
+  liveRunByConversation.clear()
+}
+
+function noteLiveRun(type, run) {
+  if (!run?.conversation_id || !run.run_id) return
+  const live = type === 'run_started' || (run.status !== 'completed' && run.status !== 'failed' && run.status !== 'cancelled')
+  if (!live) {
+    // An ended run is no longer the conversation's current one.
+    if (liveRunByConversation.get(run.conversation_id) === run.run_id) liveRunByConversation.delete(run.conversation_id)
+    return
+  }
+  if (liveRunByConversation.size >= MAX_ANNOUNCED_RUNS) liveRunByConversation.clear()
+  liveRunByConversation.set(run.conversation_id, run.run_id)
+}
+
+function settleRun(runId) {
+  if (announcedRuns.size >= MAX_ANNOUNCED_RUNS) announcedRuns.clear()
+  announcedRuns.add(runId)
+}
+
 export function createWebSocketHandler(deps) {
   const {
     addMessage,
@@ -200,6 +305,7 @@ export function createWebSocketHandler(deps) {
     setCanvasFiles,
     setCurrentCanvasFileIndex,
     setCustomUIContent,
+    settleCanvasDocument,
     setIsCanvasOpen,
     setSessionFiles,
     getFileType,
@@ -212,11 +318,37 @@ export function createWebSocketHandler(deps) {
     streamToken,
     streamEnd,
     getVisibleConversationId,
+    retrySteer,
     onRunStatus,
     onConversationSaved,
+    onPromptPinState,
     onContextUsage,
     onContextCompaction,
   } = deps
+
+  // A run the server ended without the user stopping it (issue #1218).
+  function announceInterruptedRun(run) {
+    const notice = interruptedRunNotice(run)
+    // A completed run saved its turn before reporting. Any other ending (stop,
+    // model failure, shutdown) reports before it commits, so only the run's
+    // own `conversation_saved` frame settles it; a fence arriving after that
+    // must not claim the turn was lost.
+    if (run && run.status === 'completed') settleRun(run.run_id)
+    if (!notice || announcedRuns.has(run.run_id)) return
+    // A conversation that is not on screen shows it through the history list
+    // indicator instead; a notice here would land in the wrong chat.
+    if (typeof getVisibleConversationId === 'function' && run.conversation_id !== getVisibleConversationId()) return
+    settleRun(run.run_id)
+    // Only the conversation's current run owns the busy indicators: a newer
+    // run may be executing, and its Stop button must stay.
+    const current = liveRunByConversation.get(run.conversation_id)
+    if (!current || current === run.run_id) {
+      setIsThinking(false)
+      clearAgentRunning()
+      if (typeof setIsSynthesizing === 'function') setIsSynthesizing(false)
+    }
+    addMessage({ role: 'system', content: notice, type: 'warning', timestamp: new Date().toISOString() })
+  }
 
   // Clear the agent-run-in-flight flag on any terminal agent event. Optional so
   // existing handler tests that don't inject the setter keep working.
@@ -356,6 +488,13 @@ export function createWebSocketHandler(deps) {
     }
   }
 
+  // Close the history entry of a finished canvas write (issue #1297).
+  const settleCanvas = (data, failed) => {
+    if (typeof settleCanvasDocument !== 'function') return
+    if (!data.tool_call_id && !data.invocation_id) return
+    settleCanvasDocument({ invocationId: data.invocation_id || null, toolCallId: data.tool_call_id || null, failed })
+  }
+
   const handleIntermediateUpdate = (data) => {
     try {
       const updateType = data.update_type
@@ -447,7 +586,12 @@ export function createWebSocketHandler(deps) {
               }))
 
             if (canvasFiles.length > 0) {
-              setCanvasFiles(canvasFiles)
+              // Inline files have no storage key; the producing call keeps
+              // one call's previews apart from another's of the same name.
+              setCanvasFiles(canvasFiles, {
+                origin: 'progress_artifacts',
+                producerId: data.invocation_id || updateData.invocation_id || updateData.tool_call_id || data.tool_call_id || null,
+              })
               if (display.primary_file) {
                 const idx = canvasFiles.findIndex(f => f.filename === display.primary_file)
                 setCurrentCanvasFileIndex(idx >= 0 ? idx : 0)
@@ -466,7 +610,13 @@ export function createWebSocketHandler(deps) {
           break
         case 'canvas_content':
           if (updateData && updateData.content) {
-            setCanvasContent(typeof updateData.content === 'string' ? updateData.content : String(updateData.content || ''))
+            // A tool's progress preview. Repeated frames from one call update
+            // one history entry instead of adding one per frame.
+            const panelId = updateData.invocation_id || updateData.tool_call_id || null
+            setCanvasContent(
+              typeof updateData.content === 'string' ? updateData.content : String(updateData.content || ''),
+              { panelId, toolName: updateData.tool_name || '' },
+            )
           }
           break
         case 'canvas_files':
@@ -486,7 +636,7 @@ export function createWebSocketHandler(deps) {
               canvasFiles = [iframeFile, ...canvasFiles]
             }
 
-            setCanvasFiles(canvasFiles)
+            setCanvasFiles(canvasFiles, { origin: 'canvas_files' })
             // If backend provided display hints, respect them (e.g., primary_file)
             if (updateData.display && updateData.display.primary_file) {
               const idx = canvasFiles.findIndex(f => f.filename === updateData.display.primary_file)
@@ -506,7 +656,7 @@ export function createWebSocketHandler(deps) {
           break
         case 'custom_ui':
           if (updateData && updateData.type === 'html_injection' && updateData.content) {
-            setCustomUIContent({ type: 'html_injection', content: updateData.content, toolName: updateData.tool_name, serverName: updateData.server_name, timestamp: Date.now() })
+            setCustomUIContent({ type: 'html_injection', content: updateData.content, toolName: updateData.tool_name, serverName: updateData.server_name, toolCallId: updateData.invocation_id || updateData.tool_call_id || null, timestamp: Date.now() })
           }
           break
         case 'files_update':
@@ -520,8 +670,12 @@ export function createWebSocketHandler(deps) {
                   !updateData.files.every(f => f.source === 'user')
 
                 if (shouldAutoOpenCanvas) {
-                  const cFiles = viewableFiles.map(f => ({ ...f, type: getFileType(f.filename) }))
-                  setCanvasFiles(cFiles)
+                  // A user's own attachment is not canvas output: keep it out
+                  // of the canvas history (issue #1297).
+                  const cFiles = viewableFiles
+                    .filter(f => f.source !== 'user')
+                    .map(f => ({ ...f, type: getFileType(f.filename) }))
+                  setCanvasFiles(cFiles, { origin: 'files_update' })
                   setCurrentCanvasFileIndex(0)
                   setCanvasContent('')
                   setCustomUIContent(null)
@@ -551,6 +705,23 @@ export function createWebSocketHandler(deps) {
       // history list, including for conversations that are not on screen.
       if (data.type === 'run_started' || data.type === 'run_status' || data.type === 'runs_snapshot') {
         if (typeof onRunStatus === 'function') onRunStatus(data)
+        // Live status frames only, not a snapshot of runs that ended earlier.
+        if (data.type === 'run_started') noteLiveRun('run_started', data)
+        // A snapshot after a reconnect replaces what this tab knew about live runs.
+        if (data.type === 'runs_snapshot') {
+          liveRunByConversation.clear()
+          for (const snapshotRun of data.runs || []) {
+            noteLiveRun('runs_snapshot', snapshotRun)
+            // A run already over when the snapshot was taken may or may not have
+            // saved, and nothing here can tell. A missing notice is better than
+            // a false "not saved, send again", so a later fence for it is silent.
+            if (['completed', 'failed', 'cancelled'].includes(snapshotRun?.status)) settleRun(snapshotRun.run_id)
+          }
+        }
+        if (data.type === 'run_status') {
+          announceInterruptedRun(data.run)
+          noteLiveRun('run_status', data.run)
+        }
         // A new chat has no conversation id until the turn is saved, so the
         // server mints one when it admits the run and reports it here. Adopting
         // it now is what lets the routing below recognise this run's own events
@@ -573,12 +744,11 @@ export function createWebSocketHandler(deps) {
       // the wrong chat" failure this feature has to avoid.
       //
       // The `run_id` test is what makes this safe rather than merely
-      // approximate. Only a tracked run tags its events, and a tracked run
-      // always has a conversation id (the server refuses to start one without
-      // it), so a mismatch here is always a background run -- including when
-      // nothing is on screen yet, which is exactly when a fresh, empty chat
-      // would otherwise fill up with another conversation's output. Untagged
-      // events, from older producers and the whole untracked single-run path,
+      // approximate. Every chat turn is a run (issue #1128) and tags its
+      // events, and a run always has a conversation id, so a mismatch here is
+      // always a background run -- including when nothing is on screen yet,
+      // which is exactly when a fresh, empty chat would otherwise fill up with
+      // another conversation's output. Untagged events, from older producers,
       // are always applied.
       // An approval request for a conversation that is not on screen is not
       // shown as a modal here -- a prompt about a chat the user is not looking
@@ -586,6 +756,26 @@ export function createWebSocketHandler(deps) {
       // flagged as needing attention in the history list instead, and the
       // server replays the request when that conversation is opened, so the
       // frame is deferred rather than lost.
+      // A steer whose owner did not answer is repeated once with its own
+      // request id (issue #1128), silently. Before the routing above: the
+      // user may have switched conversations while it timed out, and the
+      // repeat is still owed.
+      if (data.type === 'error' && typeof retrySteer === 'function' && retrySteer(data)) return
+
+      // A save seen off-screen still settles its run (issue #1218): switching
+      // back before a later fence must not show the turn as lost.
+      if (data.type === 'conversation_saved') {
+        // A save that rebinds the thread to a new conversation id is untagged
+        // (the client must adopt the id) and names its run separately.
+        const savedRunId = data.run_id || data.saved_run_id
+        if (savedRunId) {
+          settleRun(savedRunId)
+          if (!data.run_id && typeof onRunStatus === 'function') {
+            onRunStatus({ type: 'run_saved', run_id: savedRunId, conversation_id: data.saved_from_conversation_id })
+          }
+        }
+      }
+
       if (data.run_id && data.conversation_id && typeof getVisibleConversationId === 'function') {
         const visible = getVisibleConversationId()
         if (visible !== data.conversation_id) {
@@ -599,7 +789,13 @@ export function createWebSocketHandler(deps) {
   switch (data.type) {
         // Direct tool lifecycle events (new simplified callback path)
         case 'tool_start': {
-          if (isCanvasTool(data.tool_name)) break; // Suppress any chat message for canvas
+          if (isCanvasTool(data.tool_name)) {
+            // No transcript bubble and no artifact yet. The arguments are a
+            // draft: an approval can edit them and a denied or blocked call
+            // never reaches the panel. The canvas_content frame creates the
+            // hidden artifact with the text that was actually shown.
+            break
+          }
           appendOnce(
             mapMessages,
             addMessage,
@@ -633,7 +829,8 @@ export function createWebSocketHandler(deps) {
         }
         case 'tool_complete': {
           if (isCanvasTool(data.tool_name)) {
-            // No update needed; canvas_content event handles display
+            noteCanvasArtifact(mapMessages, data, '', data.success ? 'completed' : 'failed')
+            settleCanvas(data, !data.success)
             break
           }
           mapMessages(prev => mapToolRows(prev, data, {
@@ -667,6 +864,8 @@ export function createWebSocketHandler(deps) {
             break
           }
           if (isCanvasTool(data.tool_name)) {
+            noteCanvasArtifact(mapMessages, data, '', 'failed')
+            settleCanvas(data, true)
             addMessage({
               role: 'system',
               content: `Canvas render failed: ${data.error || 'Unknown error'}`,
@@ -700,7 +899,23 @@ export function createWebSocketHandler(deps) {
         }
         case 'canvas_content': {
           if (data.content) {
-            setCanvasContent(typeof data.content === 'string' ? data.content : String(data.content))
+            // Structured content is JSON, the same text the stored row keeps.
+            const shown = canvasFrameText(data)
+            // An atlas_canvas write is a document in the canvas history;
+            // any other tool's frame is a panel-only preview (issue #1297).
+            const isDocument = (data.tool_call_id || data.invocation_id) && isCanvasTool(data.tool_name)
+            setCanvasContent(shown, isDocument
+              ? { document: { invocationId: data.invocation_id || null, toolCallId: data.tool_call_id || null, toolName: data.tool_name } }
+              : { panelId: data.invocation_id || data.tool_call_id || null, toolName: data.tool_name || '' })
+          }
+          // Progress frames from other tools stay panel-only. A tracked tool
+          // stamps its own id and name on them, so the canvas tool name is
+          // what marks a document write. That frame updates the hidden
+          // artifact so a local save keeps the text the panel showed, in
+          // display order.
+          if ((data.tool_call_id || data.invocation_id) && isCanvasTool(data.tool_name)) {
+            const text = canvasFrameText(data)
+            if (text) noteCanvasArtifact(mapMessages, data, text)
           }
           break
         }
@@ -768,12 +983,38 @@ export function createWebSocketHandler(deps) {
           }
           break
         }
+        case 'prompt_pin_state': {
+          // Issue #1169: this turn committed a team-prompt pin change. The new
+          // revision arrives now, not with the end-of-turn save, so the next
+          // change is decided on it.
+          if (typeof onPromptPinState === 'function' && 'prompt_library_pin_revision' in data) {
+            onPromptPinState(data)
+          }
+          break
+        }
         case 'conversation_saved': {
-          if (data.conversation_id && typeof setActiveConversationId === 'function') {
+          // Preserve Sandia's run-persistence notification.
+          if (data.run_id && typeof onRunStatus === 'function') {
+            onRunStatus({ type: 'run_saved', run_id: data.run_id, conversation_id: data.conversation_id })
+          }
+
+          // Background saves must not replace the visible conversation.
+          const visibleId = typeof getVisibleConversationId === 'function'
+            ? getVisibleConversationId()
+            : null
+          if (
+            data.conversation_id &&
+            (!visibleId || data.conversation_id === visibleId) &&
+            typeof setActiveConversationId === 'function'
+          ) {
             setActiveConversationId(data.conversation_id)
           }
+
           if (data.conversation_id && typeof onConversationSaved === 'function') {
             onConversationSaved(data.conversation_id)
+          }
+          if (typeof onPromptPinState === 'function' && 'prompt_library_pin_revision' in data) {
+            onPromptPinState(data)
           }
           break
         }
@@ -831,10 +1072,35 @@ export function createWebSocketHandler(deps) {
         case 'warning':
           addMessage({ role: 'system', content: `Warning: ${data.message}`, type: 'warning', timestamp: new Date().toISOString() })
           break
+        // Acknowledgements of reset_session / restore_conversation. WSContext
+        // matches them to the held frame; nothing else needs to react.
+        case 'session_reset':
+        case 'conversation_restored':
+          break
+        // Raised by WSContext when a New Chat or a conversation switch could not
+        // be confirmed by the server (timeout, or held too long while offline).
+        case 'navigation_failed':
+          addMessage({
+            role: 'system',
+            content: `${data.message || 'The server did not confirm the change.'} The chat on screen may not match the server session; reload the page if replies look wrong.`,
+            type: 'warning',
+            timestamp: new Date().toISOString(),
+          })
+          break
         case 'error':
+          // The reply to a malformed background `list_runs` poll is not about
+          // anything the user did: it must neither land in the transcript nor
+          // touch the running state (issue #1219).
+          if (data.error_type === 'invalid_request' && typeof data.message === 'string' && data.message.startsWith('watch_end')) {
+            console.warn('list_runs poll refused:', data.message)
+            break
+          }
           // A refused steer (issue #1042) leaves the running turn running:
-          // report it without tearing down the turn's indicators.
-          if (data.steering === true) {
+          // report it without tearing down the turn's indicators. So does a
+          // stop or steer for a run another server executes that could not be
+          // reached (issue #1128): the run is still going there, and Stop must
+          // stay available.
+          if (data.steering === true || (data.error_type === 'run_control_unavailable' && data.run_id)) {
             addMessage({ role: 'system', content: `Error: ${data.message}`, timestamp: new Date().toISOString() })
             break
           }
@@ -867,6 +1133,11 @@ export function createWebSocketHandler(deps) {
             })
             break
           }
+          // The conversation's team prompt changed elsewhere (issue #1169):
+          // adopt the stored selection, then report the refusal as usual.
+          if (data.error_type === 'prompt_pin_conflict' && typeof onPromptPinState === 'function') {
+            onPromptPinState(data)
+          }
           setIsThinking(false)
           clearAgentRunning()
           if (typeof setIsSynthesizing === 'function') setIsSynthesizing(false)
@@ -879,7 +1150,24 @@ export function createWebSocketHandler(deps) {
           if (typeof onContextCompaction === 'function' && data.error_type !== 'compaction_in_progress') {
             onContextCompaction({ status: 'failed', silent: true })
           }
-          addMessage({ role: 'system', content: `Error: ${data.message}`, timestamp: new Date().toISOString() })
+          addMessage({
+            role: 'system',
+            content: `Error: ${data.message}`,
+            timestamp: new Date().toISOString(),
+            // A stored team-prompt pin blocks the conversation (issue #1169):
+            // offer its owner the clear, for the conversation the server named.
+            ...(data.recovery === 'clear_team_prompt' && typeof data.conversation_id === 'string' && data.conversation_id
+              ? {
+                  recovery: {
+                    action: 'clear_team_prompt',
+                    conversationId: data.conversation_id,
+                    problem: data.pin_problem || null,
+                    // The pin revision the refusal saw: the clear is refused if it moved since.
+                    revision: Number.isInteger(data.prompt_library_pin_revision) ? data.prompt_library_pin_revision : null,
+                  },
+                }
+              : {}),
+          })
           break
         case 'agent_step_update':
           setCurrentAgentStep(data.current_step)
@@ -959,6 +1247,11 @@ export function createWebSocketHandler(deps) {
               arguments: data.arguments || {},
               allow_edit: data.allow_edit !== false,
               admin_required: data.admin_required || false,
+              // False when the server kept this call on the gate on purpose
+              // (a policy hook escalation or a launched child): the
+              // auto-approve switch must not answer it. Absent from older
+              // servers, which means the old behaviour.
+              auto_approvable: data.auto_approvable !== false,
               status: 'pending',
               timestamp: new Date().toISOString()
             }, data),

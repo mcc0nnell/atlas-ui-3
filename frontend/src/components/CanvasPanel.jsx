@@ -1,8 +1,11 @@
-import { X, ChevronLeft, ChevronRight, Download, FileText, Image, File, Code, Maximize2, Minimize2, PanelRight, PanelTop } from 'lucide-react'
+import { X, ChevronLeft, ChevronRight, Download, FileText, Image, File, Code, Maximize2, Minimize2, PanelRight, PanelTop, Copy, Check } from 'lucide-react'
 import { useChat } from '../contexts/ChatContext'
-import { marked } from 'marked'
+import { marked } from '../utils/markdownRenderer'
 import DOMPurify from 'dompurify'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
+import { canvasEntryLabel, selectedCanvasIndex } from '../utils/canvasHistory'
+import { copyTextToClipboard } from '../utils/clipboard'
+import { useCodeBlockCopy } from '../hooks/useCodeBlockCopy'
 
 // DOMPurify configuration for allowing iframes in HTML content
 const IFRAME_SANITIZE_CONFIG = {
@@ -48,6 +51,49 @@ const processCanvasContent = (content) => {
 
 
 const MIN_WIDTH = 300;
+const NO_FILES = [];
+
+// What the panel shows: the selected entry of the conversation's canvas
+// history (issue #1297). A context without a history (older callers, tests
+// that mock the chat context) falls back to the latest-of-kind values.
+function useCanvasSelection(chat) {
+  const {
+    canvasHistory,
+    canvasContent: legacyContent,
+    customUIContent: legacyCustomUI,
+    canvasFiles: legacyFiles,
+    currentCanvasFileIndex: legacyFileIndex,
+    setCurrentCanvasFileIndex: legacySetFileIndex,
+    setCanvasEntryFileIndex,
+  } = chat;
+  if (!canvasHistory || !Array.isArray(canvasHistory.entries)) {
+    return {
+      entries: NO_FILES,
+      selectedIndex: -1,
+      entry: null,
+      canvasContent: legacyContent,
+      customUIContent: legacyCustomUI,
+      canvasFiles: legacyFiles,
+      currentCanvasFileIndex: legacyFileIndex,
+      setCurrentCanvasFileIndex: legacySetFileIndex,
+    };
+  }
+  const entries = canvasHistory.entries;
+  const selectedIndex = selectedCanvasIndex(canvasHistory);
+  const entry = selectedIndex >= 0 ? entries[selectedIndex] : null;
+  return {
+    entries,
+    selectedIndex,
+    entry,
+    canvasContent: entry?.kind === 'text' ? entry.text : '',
+    customUIContent: entry?.kind === 'custom_ui' ? entry.customUI : null,
+    canvasFiles: entry?.kind === 'files' ? entry.files : NO_FILES,
+    currentCanvasFileIndex: entry?.kind === 'files' ? (entry.fileIndex || 0) : 0,
+    setCurrentCanvasFileIndex: (index) => {
+      if (entry && setCanvasEntryFileIndex) setCanvasEntryFileIndex(entry.id, index);
+    },
+  };
+}
 
 const CanvasPanel = ({
   isOpen,
@@ -59,23 +105,40 @@ const CanvasPanel = ({
   onToggleSize,
   onToggleOrientation,
 }) => {
-  const { 
-    canvasContent, 
-    customUIContent, 
-    canvasFiles, 
-    currentCanvasFileIndex, 
+  const chat = useChat();
+  const { downloadFile, selectCanvasEntry, stepCanvasEntry, followLatestCanvas } = chat;
+  const {
+    entries: historyEntries,
+    selectedIndex: historyIndex,
+    entry: selectedEntry,
+    canvasContent,
+    customUIContent,
+    canvasFiles,
+    currentCanvasFileIndex,
     setCurrentCanvasFileIndex,
-    downloadFile 
-  } = useChat();
+  } = useCanvasSelection(chat);
+  const selectedEntryId = selectedEntry?.id ?? null;
+  const historyCount = historyEntries.length;
   const [isMobile, setIsMobile] = useState(false);
   const [width, setWidth] = useState(() => {
     if (window.innerWidth < 768) return window.innerWidth;
     return Math.max(400, Math.min(window.innerWidth * 0.5, window.innerWidth * 0.9));
   });
   const [isResizing, setIsResizing] = useState(false);
-  const [currentFileContent, setCurrentFileContent] = useState(null);
-  const [isLoadingFile, setIsLoadingFile] = useState(false);
-  const [fileError, setFileError] = useState(null);
+  const [currentFileContent, setCurrentFileContentState] = useState(null);
+  const [isLoadingFile, setIsLoadingFileState] = useState(false);
+  const [fileError, setFileErrorState] = useState(null);
+  // Feedback state for the header Copy button: 'idle' | 'copied' | 'failed'.
+  const [copyState, setCopyState] = useState('idle');
+  const copyTimerRef = useRef(null);
+  // Bumped whenever the displayed content changes or the panel unmounts, so a
+  // clipboard write that resolves late cannot flash feedback on new content.
+  const copyTokenRef = useRef(0);
+  // The scrollable content container. Code blocks rendered from markdown carry
+  // the shared renderer's Copy button, whose clicks are handled here by
+  // delegation (shared with Message.jsx) — without this listener the buttons
+  // inside the canvas are inert (#1151).
+  const contentRef = useCodeBlockCopy();
 
   useEffect(() => {
     const checkMobile = () => {
@@ -89,6 +152,30 @@ const CanvasPanel = ({
     checkMobile();
     window.addEventListener('resize', checkMobile);
     return () => window.removeEventListener('resize', checkMobile);
+  }, []);
+
+  // Drop any copied/failed feedback when the displayed content changes, so
+  // switching files never leaves a stale "Copied" on the new content.
+  useEffect(() => {
+    copyTokenRef.current += 1;
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopyState('idle');
+  }, [currentCanvasFileIndex, canvasFiles, canvasContent, customUIContent, selectedEntryId]);
+
+  // A hidden panel is not being read: the next output shows when it reopens,
+  // instead of an older entry the user had paged back to (issue #1297).
+  useEffect(() => {
+    if (!isOpen && followLatestCanvas) followLatestCanvas();
+  }, [isOpen, followLatestCanvas]);
+
+  // Clear a pending feedback timeout on unmount so the state update never
+  // fires on a dead component.
+  useEffect(() => () => {
+    copyTokenRef.current += 1;
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
   }, []);
 
   // Notify parent component when width changes
@@ -131,10 +218,19 @@ const CanvasPanel = ({
 
   // Load current file content when canvas files or index changes
   useEffect(() => {
+    // Paging through the history can start a new load before the previous one
+    // finished; a late result must not replace the entry now selected.
+    let cancelled = false;
+    const setCurrentFileContent = (value) => { if (!cancelled) setCurrentFileContentState(value); };
+    const setFileError = (value) => { if (!cancelled) setFileErrorState(value); };
+    const setIsLoadingFile = (value) => { if (!cancelled) setIsLoadingFileState(value); };
     const loadCurrentFile = async () => {
+      // A document or custom-UI entry has no file. Clear the loading flag
+      // too: a fetch cancelled by switching away never reaches its finally.
       if (!canvasFiles || canvasFiles.length === 0) {
         setCurrentFileContent(null);
         setFileError(null);
+        setIsLoadingFile(false);
         return;
       }
 
@@ -142,6 +238,7 @@ const CanvasPanel = ({
       if (!currentFile) {
         setCurrentFileContent(null);
         setFileError(null);
+        setIsLoadingFile(false);
         return;
       }
 
@@ -235,7 +332,16 @@ const CanvasPanel = ({
     };
 
     loadCurrentFile();
+    return () => { cancelled = true; };
   }, [canvasFiles, currentCanvasFileIndex]);
+
+  // Release the object URL of a file view that is no longer shown.
+  useEffect(() => () => {
+    const url = currentFileContent?.url;
+    if (typeof url === 'string' && url.startsWith('blob:') && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(url);
+    }
+  }, [currentFileContent]);
 
   // Navigation functions
   const navigateToFile = (index) => {
@@ -258,6 +364,65 @@ const CanvasPanel = ({
       downloadFile(currentFile.filename, currentFile.s3_key);
     }
   };
+
+  // File types that have no text representation to put on the clipboard.
+  const isTextualCanvasFile = (fileContent) =>
+    Boolean(fileContent) && !['image', 'pdf', 'iframe'].includes(fileContent.type);
+
+  // What the Copy button would copy, mirroring renderContent()'s display
+  // priority: the current canvas file, then inline custom UI, then a custom-UI
+  // error message, then legacy canvas content. Null when nothing
+  // clipboard-worthy is displayed. Deriving both the text and the enabled
+  // state from this one decision keeps Copy from grabbing content that is not
+  // on screen (e.g. stale canvasContent hidden behind an error).
+  // Empty or missing text counts as nothing to copy, so the button is
+  // disabled rather than copying "undefined" and reporting success.
+  const textOrNull = (value) =>
+    value === null || value === undefined || value === '' ? null : String(value);
+
+  const getCanvasTextToCopy = () => {
+    if (canvasFiles && canvasFiles.length > 0) {
+      if (isTextualCanvasFile(currentFileContent)) {
+        return textOrNull(currentFileContent.content);
+      }
+      return null;
+    }
+    if (customUIContent && customUIContent.type === 'html_injection') {
+      return textOrNull(customUIContent.content);
+    }
+    if (customUIContent && customUIContent.type === 'error') {
+      return textOrNull(customUIContent.content);
+    }
+    if (canvasContent) {
+      return textOrNull(processCanvasContent(canvasContent));
+    }
+    return null;
+  };
+
+  const canCopyCanvasContent = () => !isLoadingFile && getCanvasTextToCopy() !== null;
+
+  // Copy the displayed canvas text and flash visible feedback on the header
+  // button — green check on success, red cross on failure (#1151).
+  const handleCopyCanvasContent = async () => {
+    if (isLoadingFile) return;
+    const text = getCanvasTextToCopy();
+    if (text === null) return;
+
+    const token = copyTokenRef.current;
+    const succeeded = await copyTextToClipboard(text);
+    // Content changed or the panel unmounted while the write was pending.
+    if (token !== copyTokenRef.current) return;
+    setCopyState(succeeded ? 'copied' : 'failed');
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopyState('idle'), 2000);
+  };
+
+  const copyButtonLabel =
+    copyState === 'copied'
+      ? 'Copied to clipboard'
+      : copyState === 'failed'
+        ? 'Copy failed'
+        : 'Copy canvas content to clipboard';
 
   const getFileIcon = (fileType) => {
     switch (fileType) {
@@ -283,7 +448,7 @@ const CanvasPanel = ({
       if (fileError) {
         return (
           <div className="p-4">
-            <div className="text-red-400 text-center">
+            <div className="atlas-fg-danger text-center">
               Error loading file: {fileError}
             </div>
           </div>
@@ -390,7 +555,7 @@ const CanvasPanel = ({
     if (customUIContent && customUIContent.type === 'error') {
       return (
         <div className="p-4">
-          <div className="text-red-400 text-center">
+          <div className="atlas-fg-danger text-center">
             {customUIContent.content}
           </div>
         </div>
@@ -487,8 +652,92 @@ const CanvasPanel = ({
       )}
       {/* Header */}
       <div className="border-b border-gray-700 bg-gray-900">
-        <div className="flex items-center justify-between p-4">
-          <h2 className="text-lg font-semibold text-gray-100">Canvas</h2>
+        <div className="flex items-center justify-between gap-2 p-4">
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+            <h2 className="text-lg font-semibold text-gray-100">Canvas</h2>
+            {/* Conversation-wide history (issue #1297): page through every
+                output the canvas has shown. Display only -- it sends nothing
+                and changes nothing the model sees. The counter doubles as a
+                selector: a native <select> sits over it, so the list works
+                with keyboard, screen readers and touch alike. */}
+            {historyCount > 1 && (
+              <div className="flex items-center gap-1" data-testid="canvas-history-nav">
+                <button
+                  onClick={() => stepCanvasEntry && stepCanvasEntry(-1)}
+                  disabled={historyIndex <= 0}
+                  className="p-1.5 rounded bg-gray-700 hover:bg-gray-600 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                  title="Previous canvas item"
+                  aria-label="Previous canvas item"
+                  data-testid="canvas-history-prev"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <div className="relative">
+                  <span
+                    className="block text-xs text-gray-300 bg-gray-700 hover:bg-gray-600 px-2 py-1 rounded tabular-nums whitespace-nowrap"
+                    data-testid="canvas-history-counter"
+                    aria-hidden="true"
+                  >
+                    {historyIndex + 1} / {historyCount}
+                  </span>
+                  <select
+                    value={selectedEntryId ?? ''}
+                    onChange={(e) => selectCanvasEntry && selectCanvasEntry(e.target.value)}
+                    className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                    title="Choose a canvas item"
+                    aria-label={`Canvas item ${historyIndex + 1} of ${historyCount}`}
+                    data-testid="canvas-history-select"
+                  >
+                    {historyEntries.map((item, i) => (
+                      <option key={item.id} value={item.id}>
+                        {`${i + 1}. ${canvasEntryLabel(item)}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <button
+                  onClick={() => stepCanvasEntry && stepCanvasEntry(1)}
+                  disabled={historyIndex >= historyCount - 1}
+                  className="p-1.5 rounded bg-gray-700 hover:bg-gray-600 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                  title="Next canvas item"
+                  aria-label="Next canvas item"
+                  data-testid="canvas-history-next"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+            {/* Copy the currently displayed content to the clipboard with
+                visible feedback; disabled for image/PDF/iframe content, which
+                has no text representation to copy (#1151). */}
+            <button
+              onClick={handleCopyCanvasContent}
+              disabled={!canCopyCanvasContent()}
+              className={`p-2 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                copyState === 'copied'
+                  ? 'bg-green-700 hover:bg-green-800 text-white'
+                  : copyState === 'failed'
+                    ? 'bg-red-600 hover:bg-red-700 text-white'
+                    : 'bg-gray-700 hover:bg-gray-600'
+              }`}
+              title={copyButtonLabel}
+              aria-label={copyButtonLabel}
+              data-testid="canvas-copy-button"
+            >
+              {copyState === 'copied' ? (
+                <Check className="w-4 h-4" />
+              ) : copyState === 'failed' ? (
+                <X className="w-4 h-4" />
+              ) : (
+                <Copy className="w-4 h-4" />
+              )}
+            </button>
+            {/* Announce the outcome to screen readers; the icon and colour
+                alone are not perceivable to everyone. */}
+            <span role="status" className="sr-only" data-testid="canvas-copy-status">
+              {copyState === 'copied' ? 'Copied to clipboard' : copyState === 'failed' ? 'Copy failed' : ''}
+            </span>
+          </div>
           <div className="flex items-center gap-2">
             {!orientationLocked && (
             <button
@@ -574,7 +823,7 @@ const CanvasPanel = ({
         )}
       </div>
       {/* Content */}
-      <div className="flex-1 overflow-y-auto custom-scrollbar">
+      <div ref={contentRef} className="flex-1 overflow-y-auto custom-scrollbar">
         {renderContent()}
       </div>
     </aside>

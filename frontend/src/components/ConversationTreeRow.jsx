@@ -7,27 +7,59 @@
 // root and for a grandchild.
 
 const RUN_INDICATORS = {
-  queued: { label: 'Queued', dot: 'bg-blue-400', text: 'text-blue-400', pulse: true },
-  running: { label: 'Running', dot: 'bg-green-400', text: 'text-green-400', pulse: true },
-  waiting_for_input: { label: 'Needs approval', dot: 'bg-amber-400', text: 'text-amber-400', pulse: true },
-  failed: { label: 'Failed', dot: 'bg-red-400', text: 'text-red-400', pulse: false },
-  cancelled: { label: 'Stopped', dot: 'bg-gray-500', text: 'text-gray-500', pulse: false },
+  queued: { label: 'Queued', dot: 'bg-blue-400', text: 'atlas-fg-info', pulse: true },
+  running: { label: 'Running', dot: 'bg-green-400', text: 'atlas-fg-success', pulse: true },
+  waiting_for_input: { label: 'Needs approval', dot: 'bg-amber-400', text: 'atlas-fg-warning', pulse: true },
+  failed: { label: 'Failed', dot: 'bg-red-400', text: 'atlas-fg-danger', pulse: false },
+  cancelled: { label: 'Stopped', dot: 'bg-gray-500', text: 'text-gray-400', pulse: false },
 }
 
 export function RunIndicator({ run, count = 0 }) {
   // `completed` is deliberately absent: a finished run is just a conversation
   // with new messages in it, and a permanent green tick on every row it ever
   // touched would be noise.
-  const style = run && RUN_INDICATORS[run.status]
+  let style = run && RUN_INDICATORS[run.status]
   if (!style) return null
+  // The server ended this run (its coordination service was lost) and its
+  // turn was not saved: not an error the run itself hit (issue #1218).
+  if (run.status === 'failed' && run.end_reason === 'fenced') {
+    style = { ...style, label: 'Interrupted', hint: 'Interrupted because the server lost its coordination service. This response was not saved; send the message again.' }
+  }
   // A collapsed parent folds its subtree's runs into one marker. The count
   // says how many conversations are in that state, not how many runs -- a
   // conversation has at most one non-terminal run.
   const label = count > 1 ? `${style.label} (${count})` : style.label
   return (
-    <span className={`flex items-center gap-1 text-xs whitespace-nowrap ${style.text}`} title={run.error || label}>
+    <span className={`flex items-center gap-1 text-xs whitespace-nowrap ${style.text}`} title={style.hint || run.error || label}>
       <span className={`h-1.5 w-1.5 rounded-full ${style.dot} ${style.pulse ? 'animate-pulse' : ''}`} />
       {label}
+    </span>
+  )
+}
+
+// How a conversation was launched (issue #1187), from its saved metadata or,
+// before the first save, from its live run. Only origins listed here are
+// marked: a conversation the user started in the browser has none. The label
+// says what the user cares about (it was started programmatically), not which
+// interface did it; the tooltip names the interface.
+const LAUNCH_ORIGINS = {
+  agent_runs_api: { label: 'AUTO', description: 'Started programmatically via the Agent Runs API.' },
+}
+
+// Deliberately unlike the neighbouring markers: an outlined uppercase tag
+// before the title, where the sub-conversation count and the classification
+// are filled grey pills and a run state is a coloured dot with a word.
+export function LaunchOriginBadge({ origin }) {
+  const style = LAUNCH_ORIGINS[origin]
+  if (!style) return null
+  return (
+    <span
+      className="text-[10px] leading-4 font-semibold tracking-wide uppercase border border-cyan-700 text-cyan-300 px-1 rounded-sm flex-shrink-0"
+      data-testid="conversation-launch-origin"
+      title={style.description}
+      aria-label={style.description}
+    >
+      {style.label}
     </span>
   )
 }
@@ -90,7 +122,7 @@ export function ConversationTreeRow({
             <svg
               aria-hidden="true"
               xmlns="http://www.w3.org/2000/svg"
-              className="h-3 w-3 text-gray-600 flex-shrink-0"
+              className="h-3 w-3 atlas-text-gray-600 flex-shrink-0"
               fill="none"
               viewBox="0 0 24 24"
               stroke="currentColor"
@@ -98,6 +130,7 @@ export function ConversationTreeRow({
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v9a3 3 0 0 0 3 3h6m-4-4 4 4-4 4" />
             </svg>
           ) : null}
+          <LaunchOriginBadge origin={conv.launch_origin} />
           <div className="text-sm text-gray-200 truncate" title={conv.title}>
             {conv.title || 'Untitled'}
           </div>
@@ -112,13 +145,13 @@ export function ConversationTreeRow({
           )}
         </div>
         {conv.preview && (
-          <div className={`text-xs truncate mt-0.5 ${conv._optimistic ? 'text-blue-400' : 'text-gray-500'}`}>
+          <div className={`text-xs truncate mt-0.5 ${conv._optimistic ? 'atlas-fg-info' : 'text-gray-400'}`}>
             {conv.preview}
           </div>
         )}
         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1">
-          <span className="text-xs text-gray-600 whitespace-nowrap">{formatDate(conv.updated_at)}</span>
-          <span className="text-xs text-gray-600 whitespace-nowrap">{conv.message_count} msgs</span>
+          <span className="text-xs atlas-text-gray-600 whitespace-nowrap">{formatDate(conv.updated_at)}</span>
+          <span className="text-xs atlas-text-gray-600 whitespace-nowrap">{conv.message_count} msgs</span>
           {showClassification && classification && (
             <span
               className="text-xs bg-gray-700 text-gray-300 px-1.5 py-0.5 rounded"

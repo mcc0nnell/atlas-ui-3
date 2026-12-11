@@ -18,10 +18,10 @@ const LEVEL_BAR = {
 }
 
 const LEVEL_ICON = {
-  ok: 'text-emerald-400',
-  warn: 'text-amber-400',
-  high: 'text-orange-400',
-  over: 'text-red-400',
+  ok: 'atlas-fg-success',
+  warn: 'atlas-fg-warning',
+  high: 'atlas-fg-alert',
+  over: 'atlas-fg-danger',
 }
 
 const ContextUsageMeter = ({ contextCompaction, disabled = false }) => {
@@ -83,7 +83,7 @@ const ContextUsageMeter = ({ contextCompaction, disabled = false }) => {
   const shortLabel = usage ? `~${formatTokens(used)}${assumed ? '?' : ''}` : '…'
 
   return (
-    <div className="relative shrink-0" ref={panelRef}>
+    <div className="composer-toolbar-anchor relative shrink-0" ref={panelRef}>
       <button
         type="button"
         ref={buttonRef}
@@ -92,16 +92,16 @@ const ContextUsageMeter = ({ contextCompaction, disabled = false }) => {
         aria-haspopup="dialog"
         aria-label={`${fullLabel}. Estimated context of the next request. Click for details and compaction.`}
         title="Estimated context of the next request. Click for details and compaction."
-        className={`flex items-center gap-1.5 rounded px-2 py-1 text-xs text-gray-300 bg-gray-700/70 hover:bg-gray-600 whitespace-nowrap ${FOCUS_RING}`}
+        className={`flex items-center gap-1.5 rounded px-2 py-1 max-sm:h-8 text-xs text-gray-300 bg-gray-700/70 hover:bg-gray-600 whitespace-nowrap hover:text-gray-50 ${FOCUS_RING}`}
         data-testid="context-usage-meter"
       >
         {isCompacting
           ? <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
           : <Gauge className={`w-3.5 h-3.5 shrink-0 ${LEVEL_ICON[level]}`} aria-hidden="true" />}
-        <span className="sm:hidden">{shortLabel}</span>
-        <span className="hidden sm:inline">{fullLabel}</span>
+        <span className="composer-narrow-show composer-xnarrow-hide sm:hidden">{shortLabel}</span>
+        <span className="composer-narrow-hide hidden sm:inline">{fullLabel}</span>
         {usage && (
-          <span className="hidden md:block w-12 h-1.5 rounded bg-gray-600 overflow-hidden shrink-0" aria-hidden="true">
+          <span className="composer-narrow-hide hidden md:block w-12 h-1.5 rounded bg-gray-600 overflow-hidden shrink-0" aria-hidden="true">
             <span className={`block h-full ${LEVEL_BAR[level]}`} style={{ width: `${percent}%` }} />
           </span>
         )}
@@ -111,7 +111,7 @@ const ContextUsageMeter = ({ contextCompaction, disabled = false }) => {
         <div
           role="dialog"
           aria-label="Context usage and compaction"
-          className={`absolute bottom-full mb-2 w-80 max-w-[calc(100vw-2rem)] max-h-[60vh] overflow-y-auto rounded-lg border border-gray-600 bg-gray-800 p-3 text-xs text-gray-300 shadow-xl z-30 ${
+          className={`composer-toolbar-popover absolute bottom-full mb-2 w-80 max-w-[calc(100vw-2rem)] max-h-[60vh] overflow-y-auto rounded-lg border border-gray-600 bg-gray-800 p-3 text-xs text-gray-300 shadow-xl z-50 ${
             panelSide === 'right' ? 'right-0' : 'left-0'
           }`}
         >
@@ -178,12 +178,12 @@ const ContextUsageMeter = ({ contextCompaction, disabled = false }) => {
             <button
               type="submit"
               disabled={disabled || isCompacting}
-              className={`self-end rounded px-3 py-1 bg-sky-700 hover:bg-sky-600 disabled:opacity-50 disabled:cursor-not-allowed text-white ${FOCUS_RING}`}
+              className={`self-end rounded px-3 py-1 bg-sky-700 hover:bg-sky-800 disabled:opacity-50 disabled:cursor-not-allowed text-white ${FOCUS_RING}`}
               data-testid="compact-now"
             >
               {isCompacting ? 'Compacting...' : 'Compact'}
             </button>
-            <p className="text-gray-500">
+            <p className="text-gray-400">
               Older messages are summarized into a checkpoint; the full transcript is kept. You can also type /compact.
             </p>
           </form>

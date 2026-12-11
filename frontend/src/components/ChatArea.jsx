@@ -1,12 +1,15 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react'
 import { useChat } from '../contexts/ChatContext'
+import { useAudioControls } from '../hooks/useAudioControls'
+import DictationButton from './DictationButton'
 import { useWS } from '../contexts/WSContext'
-import { Send, Paperclip, X, Square, FileText, FileSearch, FileX, Image, Wrench, WifiOff, Sparkles } from 'lucide-react'
+import { Send, Paperclip, X, Square, FileText, FileSearch, FileX, Image, Wrench, WifiOff } from 'lucide-react'
 import Message from './Message'
 import WelcomeScreen from './WelcomeScreen'
 import encodeFileKeyPath from '../utils/encodeFileKeyPath'
-import { autoResizeComposer, resetComposerHeight, COMPOSER_MAX_HEIGHT } from '../utils/composerAutoResize'
+import { autoResizeComposer, resetComposerHeight, COMPOSER_MAX_HEIGHT, COMPOSER_MAX_HEIGHT_CSS } from '../utils/composerAutoResize'
 import { useComposerHeightVar } from '../hooks/useComposerHeightVar'
+import { useChatTopVar } from '../hooks/useChatTopVar'
 import { useShortViewport } from '../hooks/useShortViewport'
 import { FOCUS_RING } from '../utils/focusRing'
 import EnabledToolsIndicator from './EnabledToolsIndicator'
@@ -24,10 +27,12 @@ import AgentBusyIndicator from './AgentBusyIndicator'
 import ContextUsageMeter from './ContextUsageMeter'
 import { parseCompactCommand } from '../hooks/chat/useContextCompaction'
 import AgentRunStatus from './AgentRunStatus'
-import { openSettingsPanel } from '../utils/settingsPanelEvents'
+import AgentQuestionPrompt from './AgentQuestionPrompt'
+import AgentModeNoToolsBanner from './AgentModeNoToolsBanner'
+import ComposerNotice from './ComposerNotice'
 import { useToast } from './ui/toastContext'
-import { computeMessageChangeScroll } from '../utils/scrollDecision'
-import { currentTurnIsSleeping } from '../utils/executionState'
+import { followAfterScroll, NEAR_BOTTOM_PX } from '../utils/scrollDecision'
+import { currentTurnHasActiveRow, currentTurnIsSleeping } from '../utils/executionState'
 
 const DEFAULT_MAX_FILE_SIZE_BYTES = 250 * 1024 * 1024
 
@@ -44,6 +49,10 @@ const formatFileSize = (bytes) => {
   return `${bytes} bytes`
 }
 
+// The chat form wraps only the message box; Send, on the toolbar outside it,
+// submits through the form attribute. There is one composer per page.
+const COMPOSER_FORM_ID = 'chat-composer-form'
+
 const ChatArea = () => {
   const [inputValue, setInputValue] = useState('')
   const [isMobile, setIsMobile] = useState(false)
@@ -59,18 +68,19 @@ const ChatArea = () => {
   const [isDragOver, setIsDragOver] = useState(false)
   // Short windows collapse the attached-file list until the user asks for it.
   const [attachedFilesOpen, setAttachedFilesOpen] = useState(false)
-  const [composerFocused, setComposerFocused] = useState(false)
   const textareaRef = useRef(null)
   const messagesRef = useRef(null)
-  const endRef = useRef(null)
-  const userScrolledRef = useRef(false)
-  const prevMessageCountRef = useRef(0)
+  const followBottomRef = useRef(true)
+  const scrollGeometryRef = useRef(null)
+  const scrollIntentRef = useRef(null)
   const fileInputRef = useRef(null)
   const dragCounterRef = useRef(0)
   const composerRef = useRef(null)
+  const chatRootRef = useRef(null)
   
   const {
     messages,
+    conversationNavigationVersion,
     isWelcomeVisible,
     isThinking,
     isAgentRunning,
@@ -107,11 +117,15 @@ const ChatArea = () => {
     settings,
     contextCompaction,
   } = useChat()
-  const { isConnected, connectionStatus, sessionEnded } = useWS()
+  const { isConnected, connectionStatus, sessionEnded, authRequired, reauthenticate } = useWS()
+  const audioControls = useAudioControls()
   const toast = useToast()
   // Optional onboarding copy can be switched off in Tools and Settings.
   // Warnings, state, and actions never depend on it.
   const reduceHelpText = settings?.reduceHelpText === true
+  // Send a dictated draft as soon as it is transcribed (issue #1269). Off
+  // unless the user turned it on.
+  const autoSubmitDictation = settings?.autoSubmitDictation === true
   // The question card and the footer's "waiting for your answer" row share
   // one condition, so the row never points at a card that is not shown. It
   // does not depend on the Agent Mode toggle: that governs future sends, and
@@ -142,6 +156,16 @@ const ChatArea = () => {
   // Pair each message with its rewind ordinal once per messages change, rather
   // than re-running the two-pass scan on every render (incl. each streamed token).
   const messagesWithOrdinals = useMemo(() => withUserOrdinals(messages), [messages])
+  // The marker-only replay seed (a run reopened between segments) is internal
+  // reconciliation state. While a tool row or approval card of the current
+  // turn already shows the run is alive, drawing it as well would stack a
+  // second status indicator under that row, so it is not rendered.
+  const hideReplaySeed = useMemo(() => currentTurnHasActiveRow(messages, settings), [messages, settings])
+  // A seed the run has moved past (issue #1193) no longer marks an unfinished
+  // answer, only a run that is still going. The agent-run status and the busy
+  // row already say that for an agent run, so the seed is not drawn a third
+  // time; a run with neither indicator keeps it as its one sign of life.
+  const hideAdvancedSeed = isAgentRunning
 
   // Fine-tune capture "correct this turn" (issue #622). Only fetch consent and
   // wire the affordance when the feature flag is on; the per-message control is
@@ -178,12 +202,17 @@ const ChatArea = () => {
 
   const handleSubmitCorrection = useCallback((chosenTool, note) => {
     if (!pendingCorrection) return
-    sendCaptureCorrection(
+    const sent = sendCaptureCorrection(
       pendingCorrection.userIndex,
       pendingCorrection.content,
       chosenTool,
       { note, rejected: pendingCorrection.rejected }
     )
+    if (sent) {
+      followBottomRef.current = true
+      scrollGeometryRef.current = null
+      scrollIntentRef.current = null
+    }
     setPendingCorrection(null)
   }, [pendingCorrection, sendCaptureCorrection])
 
@@ -215,6 +244,10 @@ const ChatArea = () => {
   // Keep --atlas-composer-height in sync so floating controls (the feedback
   // button) can sit above the composer instead of on top of Send.
   useComposerHeightVar(composerRef)
+
+  // Keep --atlas-chat-top in sync so phone toolbar panels, which open up
+  // from the composer, stop at the chrome (header and banners) above.
+  useChatTopVar(chatRootRef)
 
   // Short windows (issue #1135) cap the composer in CSS and collapse the
   // pieces that were stacking into a second screen of controls.
@@ -250,87 +283,221 @@ const ChatArea = () => {
     return () => clearTimeout(timeoutId)
   }, [isMobile])
 
-  // Track if user manually scrolled up (to disable auto-scroll until they return near bottom)
+  // The last observed geometry lets us distinguish a resize/scroll-anchor
+  // adjustment from an ordinary scroll, including a pending scroll event.
+  const rememberScrollGeometry = useCallback((el) => {
+    scrollGeometryRef.current = {
+      top: el.scrollTop, height: el.scrollHeight, viewport: el.clientHeight,
+    }
+  }, [])
+
+  // Follow state is changed by scroll direction, not by message arrival. Even a
+  // small upward movement pauses following; scrolling down near the end resumes it.
   useEffect(() => {
     const el = messagesRef.current
     if (!el) return
+    rememberScrollGeometry(el)
+    let intentTimer
+    let touchY
+    let scrollbarDrag
+    const noteIntent = (direction) => {
+      scrollIntentRef.current = direction
+      if (direction === 'up' && el.scrollTop > 0) followBottomRef.current = false
+      // At the bottom a downward gesture may produce no scroll event at all.
+      if (direction === 'down' && el.scrollHeight - el.clientHeight - el.scrollTop <= NEAR_BOTTOM_PX) {
+        followBottomRef.current = true
+      }
+      clearTimeout(intentTimer)
+      intentTimer = setTimeout(() => { scrollIntentRef.current = null }, 1000)
+    }
     const handleScroll = () => {
-      const distanceFromBottom = el.scrollHeight - (el.scrollTop + el.clientHeight)
-      userScrolledRef.current = distanceFromBottom > 140 // threshold
+      const previous = scrollGeometryRef.current
+      const resized = previous && (el.scrollHeight !== previous.height || el.clientHeight !== previous.viewport)
+      const movement = previous ? el.scrollTop - previous.top : 0
+      const intended = (movement < -0.5 && scrollIntentRef.current === 'up') ||
+        (movement > 0.5 && scrollIntentRef.current === 'down')
+      if (previous && (!resized || intended)) {
+        followBottomRef.current = followAfterScroll(followBottomRef.current, previous.top, el)
+      }
+      if (intended) scrollIntentRef.current = null
+      rememberScrollGeometry(el)
+    }
+    // Nested panels get first use of wheel/touch scrolling. Only navigation
+    // past their boundary can move the conversation and change its follow state.
+    const nestedCanScroll = (target, deltaY) => {
+      for (; target && target !== el; target = target.parentElement) {
+        const overflow = window.getComputedStyle(target).overflowY
+        if (/(auto|scroll)/.test(overflow) && target.scrollHeight > target.clientHeight &&
+            (deltaY < 0 ? target.scrollTop > 0 : target.scrollTop + target.clientHeight < target.scrollHeight - 1)) return true
+      }
+      return false
+    }
+    const handleWheel = (event) => {
+      if (event.deltaY && !nestedCanScroll(event.target, event.deltaY)) noteIntent(event.deltaY < 0 ? 'up' : 'down')
+    }
+    const handleTouchStart = (event) => { touchY = event.touches[0]?.clientY }
+    const handleTouchMove = (event) => {
+      const y = event.touches[0]?.clientY
+      if (y != null && touchY != null && y !== touchY && !nestedCanScroll(event.target, touchY - y)) {
+        noteIntent(y > touchY ? 'up' : 'down')
+      }
+      touchY = y
+    }
+    const handleKeyDown = (event) => {
+      if (event.target.closest('input, textarea, select, [contenteditable="true"]')) return
+      const up = ['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)
+      const down = ['ArrowDown', 'PageDown', 'End'].includes(event.key) || (event.key === ' ' && !event.shiftKey)
+      if ((up || down) && !nestedCanScroll(event.target, up ? -1 : 1)) noteIntent(up ? 'up' : 'down')
+    }
+    const handlePointerDown = (event) => {
+      const rect = el.getBoundingClientRect()
+      if (event.target === el && event.button === 0 &&
+          (event.clientX >= rect.right - 20 || event.clientX <= rect.left + 20)) {
+        scrollbarDrag = { id: event.pointerId, y: event.clientY }
+      }
+    }
+    const handlePointerMove = (event) => {
+      if (!scrollbarDrag || event.pointerId !== scrollbarDrag.id) return
+      if (event.clientY !== scrollbarDrag.y) noteIntent(event.clientY < scrollbarDrag.y ? 'up' : 'down')
+      scrollbarDrag.y = event.clientY
+    }
+    const handlePointerEnd = (event) => {
+      if (scrollbarDrag?.id === event.pointerId) scrollbarDrag = null
     }
     el.addEventListener('scroll', handleScroll, { passive: true })
-    return () => el.removeEventListener('scroll', handleScroll)
-  }, [])
-
-  // Function to perform scroll to bottom respecting user scroll state.
-  // Use smooth=false during streaming to avoid animation fighting user scroll.
-  const scrollToBottom = useCallback((force = false, smooth = true) => {
-    const el = messagesRef.current
-    if (!el) return
-    if (userScrolledRef.current && !force) return
-    if (endRef.current && typeof endRef.current.scrollIntoView === 'function') {
-      endRef.current.scrollIntoView({ behavior: smooth ? 'smooth' : 'instant', block: 'end' })
-    } else {
-      el.scrollTop = el.scrollHeight
+    el.addEventListener('wheel', handleWheel, { passive: true })
+    el.addEventListener('touchstart', handleTouchStart, { passive: true })
+    el.addEventListener('touchmove', handleTouchMove, { passive: true })
+    el.addEventListener('keydown', handleKeyDown)
+    el.addEventListener('pointerdown', handlePointerDown)
+    window.addEventListener('pointermove', handlePointerMove)
+    window.addEventListener('pointerup', handlePointerEnd)
+    window.addEventListener('pointercancel', handlePointerEnd)
+    return () => {
+      el.removeEventListener('scroll', handleScroll)
+      el.removeEventListener('wheel', handleWheel)
+      el.removeEventListener('touchstart', handleTouchStart)
+      el.removeEventListener('touchmove', handleTouchMove)
+      el.removeEventListener('keydown', handleKeyDown)
+      el.removeEventListener('pointerdown', handlePointerDown)
+      window.removeEventListener('pointermove', handlePointerMove)
+      window.removeEventListener('pointerup', handlePointerEnd)
+      window.removeEventListener('pointercancel', handlePointerEnd)
+      clearTimeout(intentTimer)
     }
-  }, [])
+  }, [rememberScrollGeometry])
 
-  // Scroll when messages list changes (initial render or new message)
-  // Only force-scroll when a genuinely new message appears (count increases).
-  // During streaming token updates (same message, content growing), respect
-  // the user's scroll position so they can read earlier output (#441).
-  useEffect(() => {
-    // The rule itself lives in utils/scrollDecision, so the tests exercise
-    // the expression this component actually ships rather than a copy of it.
-    const { force, isStreamingUpdate } = computeMessageChangeScroll(messages, prevMessageCountRef.current)
-    prevMessageCountRef.current = messages.length
-    // During streaming token updates, only scroll if user hasn't scrolled away.
-    // Use instant scroll (no smooth animation) so users can break out easily.
-    if (isStreamingUpdate) {
-      requestAnimationFrame(() => scrollToBottom(false, false))
+  // Write only to the conversation viewport, instantly. If a scroll has moved
+  // the viewport but its event is still queued, do not overwrite that movement.
+  const scrollToBottom = useCallback(() => {
+    const el = messagesRef.current
+    if (!el || !followBottomRef.current) return
+    const previous = scrollGeometryRef.current
+    if (previous && el.scrollTop < previous.top - 0.5 &&
+        el.scrollHeight === previous.height && el.clientHeight === previous.viewport) {
+      followBottomRef.current = false
+      rememberScrollGeometry(el)
       return
     }
-    requestAnimationFrame(() => {
-      scrollToBottom(force)
-      setTimeout(() => scrollToBottom(force), 80)
-      setTimeout(() => scrollToBottom(force), 250)
-    })
+    el.scrollTop = el.scrollHeight
+    rememberScrollGeometry(el)
+  }, [rememberScrollGeometry])
+
+  const resumeFollowing = useCallback(() => {
+    followBottomRef.current = true
+    scrollGeometryRef.current = null
+    scrollIntentRef.current = null
+    scrollToBottom()
+  }, [scrollToBottom])
+
+  const previousNavigationRef = useRef(conversationNavigationVersion)
+  useEffect(() => {
+    if (previousNavigationRef.current === conversationNavigationVersion) return
+    previousNavigationRef.current = conversationNavigationVersion
+    resumeFollowing()
+  }, [conversationNavigationVersion, resumeFollowing])
+
+  const handleRewind = useCallback((...args) => {
+    const sent = rewindAndResubmit(...args)
+    if (sent) resumeFollowing()
+    return sent
+  }, [rewindAndResubmit, resumeFollowing])
+
+  useEffect(() => {
+    const frame = requestAnimationFrame(scrollToBottom)
+    return () => cancelAnimationFrame(frame)
   }, [messages, isThinking, isSynthesizing, scrollToBottom])
 
-  // Opening the mobile keyboard shrinks the shell (see visualViewportHeight),
-  // but scrollTop is preserved, which pushes the newest message below the fold.
-  // Re-anchor on a shrink unless the user deliberately scrolled up.
+  // Re-anchor on a mobile keyboard shrink only while following.
   useEffect(() => {
     const viewport = window.visualViewport
     if (!viewport) return
     let lastHeight = viewport.height
+    let frame
     const handleViewportResize = () => {
       const height = viewport.height
       const shrank = height < lastHeight - 1
       lastHeight = height
-      if (shrank) requestAnimationFrame(() => scrollToBottom(false, false))
+      if (shrank) {
+        cancelAnimationFrame(frame)
+        frame = requestAnimationFrame(scrollToBottom)
+      }
     }
     viewport.addEventListener('resize', handleViewportResize)
-    return () => viewport.removeEventListener('resize', handleViewportResize)
+    return () => {
+      viewport.removeEventListener('resize', handleViewportResize)
+      cancelAnimationFrame(frame)
+    }
   }, [scrollToBottom])
 
-  // Observe DOM mutations inside messages container (handles content expansion post-render).
-  // Never force-scroll from mutations — if the user scrolled away to read, respect that.
-  // Only the message-change effect above should force-scroll (on genuinely new messages).
+  // Markdown changes and late content (such as images) can resize the transcript
+  // without a message update. Neither may override a reader's scroll position.
   useEffect(() => {
     const el = messagesRef.current
     if (!el) return
-    const observer = new MutationObserver(() => {
-      scrollToBottom(false)
+    const resizeObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scrollToBottom)
+    resizeObserver?.observe(el)
+    for (const child of el.children) resizeObserver?.observe(child)
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.target !== el) continue
+        for (const node of record.removedNodes) if (node.nodeType === 1) resizeObserver?.unobserve(node)
+        for (const node of record.addedNodes) if (node.nodeType === 1) resizeObserver?.observe(node)
+      }
+      scrollToBottom()
     })
     observer.observe(el, { childList: true, subtree: true })
-    return () => observer.disconnect()
+    return () => {
+      observer.disconnect()
+      resizeObserver?.disconnect()
+    }
   }, [scrollToBottom])
 
-  const handleSubmit = async (e) => {
+  const handleSubmit = (e) => {
     e.preventDefault()
-    const message = inputValue.trim()
-    if (!message || !currentModel || !isConnected) return
+    return submitDraft(inputValue)
+  }
+
+  // Set while a send is awaiting @file processing, so a second Enter, a
+  // click on Send or an automatic dictation send (issue #1269) in that window
+  // cannot send the same draft twice.
+  const submitInFlightRef = useRef(false)
+
+  // The one send path for the composer: typed (Enter / Send) and dictated
+  // drafts both go through it, with the same guards. Resolves to true only
+  // when the message was handed to the connection; on any refusal the draft
+  // is left in the box. It never rejects: callers do not await it.
+  const submitDraft = (draft) => trySubmitDraft(draft).catch((error) => {
+    console.error('Error in handleSubmit:', error)
+    return false
+  })
+
+  const trySubmitDraft = async (draft) => {
+    const message = draft.trim()
+    // A confirmed expired login blocks sending too (issue #1266): the banner
+    // asks the user to sign in, and a send now would only be refused.
+    if (!message || !currentModel || !isConnected || authRequired) return false
+    if (submitInFlightRef.current) return false
 
     // `/compact [focus]` compacts between turns (issue #877); it is never
     // sent as a chat message.
@@ -338,13 +505,14 @@ const ChatArea = () => {
     if (compactCommand) {
       if (isThinking || isStreaming || isAgentRunning || contextCompaction.isCompacting) {
         toast.error('Wait for the current response to finish before compacting.')
-        return
+        return false
       }
       if (contextCompaction.compactNow(compactCommand.focus)) {
         setInputValue('')
         resetComposerHeight(textareaRef.current, messagesRef.current)
+        return true
       }
-      return
+      return false
     }
 
     // A turn that entered as a plain chat is still generating: refuse a
@@ -354,31 +522,53 @@ const ChatArea = () => {
     // steering message (issue #824), not a new turn.
     if ((isThinking || isStreaming) && !isAgentRunning) {
       toast.error('Wait for the current response to finish before sending.')
-      return
+      return false
     }
 
+    submitInFlightRef.current = true
     try {
-      // Process @file references in the message
-      const processedFiles = await processFileReferences(message)
-      const allFiles = { ...uploadedFiles, ...processedFiles }
+      let allFiles
+      try {
+        // Process @file references in the message
+        const processedFiles = await processFileReferences(message)
+        allFiles = { ...uploadedFiles, ...processedFiles }
+      } catch (error) {
+        console.error('Error in handleSubmit:', error)
+        // Still try to send the message without file processing
+        allFiles = uploadedFiles
+      }
 
       // Keep the user's text if the send was rejected (e.g. disconnected) so
-      // they don't lose their message.
-      if (!sendChatMessage(message, allFiles)) return
-      setInputValue('')
+      // they don't lose their message. A throw counts as a refusal: retrying
+      // could send the same message twice.
+      let sent
+      try {
+        sent = sendChatMessage(message, allFiles)
+      } catch (error) {
+        console.error('Error in handleSubmit:', error)
+        sent = false
+      }
+      if (!sent) return false
+      resumeFollowing()
+      // Clear only what was sent. Text added while this send waited on @file
+      // processing (refused by the in-flight guard) stays in the box; when it
+      // was appended to the sent draft, as a second dictation is, only the
+      // new part stays, so the next send does not repeat the first.
+      setInputValue(current => {
+        if (current === draft) return ''
+        if (current.startsWith(draft)) return current.slice(draft.length).replace(/^\s+/, '')
+        return current
+      })
 
       // Reset textarea height through the shared helper so the send path
       // cannot displace the transcript either (#866).
       resetComposerHeight(textareaRef.current, messagesRef.current)
-    } catch (error) {
-      console.error('Error in handleSubmit:', error)
-      // Still try to send the message without file processing
-      if (!sendChatMessage(message, uploadedFiles)) return
-      setInputValue('')
-
-      // Reset textarea height through the shared helper so the send path
-      // cannot displace the transcript either (#866).
-      resetComposerHeight(textareaRef.current, messagesRef.current)
+      requestAnimationFrame(() => {
+        if (textareaRef.current?.value) autoResizeTextarea()
+      })
+      return true
+    } finally {
+      submitInFlightRef.current = false
     }
   }
   
@@ -481,6 +671,46 @@ const ChatArea = () => {
       e.preventDefault()
       handleSubmit(e)
     }
+  }
+
+  // Dictation (issue #1251): the transcript goes into the draft at the caret
+  // (replacing a selection), spaced from the text around it, and the composer
+  // is focused so it can be edited. With "Automatically submit voice queries"
+  // on (issue #1269) the finished draft is then sent through the same path as
+  // Enter, so every send guard applies; a refused send leaves it in the box.
+  // Only a successful, non-empty transcription reaches here: useDictation
+  // drops empty, failed and cancelled ones. A transcript of a recording the
+  // browser or device interrupted (issue #1276) is only inserted, never sent
+  // automatically: it may stop mid-sentence, so the user reviews it first.
+  const insertDictation = (text, { interrupted = false } = {}) => {
+    const el = textareaRef.current
+    // The textarea is the current draft; state may be a render behind it.
+    const current = el ? el.value : inputValue
+    const start = el && typeof el.selectionStart === 'number' ? Math.min(el.selectionStart, current.length) : current.length
+    const end = el && typeof el.selectionEnd === 'number' ? Math.min(Math.max(el.selectionEnd, start), current.length) : start
+    const before = current.slice(0, start)
+    const after = current.slice(end)
+    const lead = before && !/\s$/.test(before) ? ' ' : ''
+    const trail = after && !/^\s/.test(after) ? ' ' : ''
+    const caret = before.length + lead.length + text.length
+    const draft = `${before}${lead}${text}${trail}${after}`
+    setInputValue(draft)
+    if (followUpSuggestions.length > 0) setFollowUpSuggestions([])
+    // After React has written the new value: place the caret after the
+    // inserted text and size the box to fit. Not token streaming.
+    const focusDraft = () => requestAnimationFrame(() => {
+      if (!textareaRef.current) return
+      textareaRef.current.focus()
+      textareaRef.current.setSelectionRange(caret, caret)
+      autoResizeTextarea()
+    })
+    if (!autoSubmitDictation || interrupted) {
+      focusDraft()
+      return
+    }
+    // Sent: no focus, so a phone does not raise its keyboard for a message
+    // that is already on its way. Refused: the user edits or resends it.
+    submitDraft(draft).then(sent => { if (!sent) focusDraft() })
   }
 
   const handleInputChange = (e) => {
@@ -863,14 +1093,14 @@ const ChatArea = () => {
     files.forEach(file => addUploadedFile(file))
   }
 
-  const canSend = inputValue.trim().length > 0 && currentModel && isConnected
-  const [agentAnswer, setAgentAnswer] = useState('')
+  const canSend = inputValue.trim().length > 0 && currentModel && isConnected && !authRequired
 
   const showPoweredByAtlas =
     import.meta.env.VITE_FEATURE_POWERED_BY_ATLAS === 'true'
 
   return (
     <div 
+      ref={chatRootRef}
       className="flex flex-col flex-1 min-h-0 overflow-hidden relative"
       onDragEnter={handleDragEnter}
       onDragLeave={handleDragLeave}
@@ -903,7 +1133,7 @@ const ChatArea = () => {
       {isWelcomeVisible && showPoweredByAtlas && (
         <div
           style={{ bottom: 'calc(var(--atlas-composer-height, 8rem) + 1rem)' }}
-          className="absolute left-0 right-0 z-10 px-4"
+          className="welcome-powered-by absolute left-0 right-0 z-10 px-4"
         >
           <div className="max-w-4xl mx-auto flex justify-end">
             <img
@@ -942,39 +1172,24 @@ const ChatArea = () => {
             agent-loop answers that never enter ConversationHistory). The same
             implementation drives the truncation path so the two cannot drift.
             See utils/userMessageOrdinal and issue #142. */}
-        {messagesWithOrdinals.map(({ message, userIndex }, index) => (
+        {messagesWithOrdinals.map(({ message, userIndex }, index) => (message._seed && (hideReplaySeed || (message._stepAdvanced && hideAdvancedSeed))) ? null : (
           <Message
             key={`${index}-${message.role}-${message.content?.substring(0, 20)}`}
             message={message}
             userIndex={userIndex}
-            onRewind={userIndex !== null ? rewindAndResubmit : null}
+            onRewind={userIndex !== null ? handleRewind : null}
             onCorrect={correctionHandlers[index] || null}
           />
         ))}
         {showAgentQuestion && (
-          <div className="flex items-start gap-0 sm:gap-3 w-full">
-            <div className="w-8 h-8 rounded-full bg-purple-600 items-center justify-center text-white text-sm font-medium flex-shrink-0 hidden sm:flex">
-              A
-            </div>
-            <div className="flex-1 min-w-0 bg-gray-800 rounded-lg p-3 sm:p-4 border border-purple-700">
-              <div className="text-sm font-medium text-purple-300 mb-2">Agent needs your input</div>
-              <div className="text-gray-200 mb-3">{agentPendingQuestion}</div>
-              <div className="flex gap-2">
-                <input
-                  value={agentAnswer}
-                  onChange={(e) => setAgentAnswer(e.target.value)}
-                  placeholder="Type your answer..."
-                  className="flex-1 px-3 py-2 bg-gray-900 border border-gray-700 rounded-lg text-gray-200"
-                />
-                <button
-                  onClick={() => { if (agentAnswer.trim()) { answerAgentQuestion(agentAnswer.trim()); setAgentAnswer(''); setAgentPendingQuestion(null) } }}
-                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg"
-                >
-                  Send
-                </button>
-              </div>
-            </div>
-          </div>
+          <AgentQuestionPrompt
+            question={agentPendingQuestion}
+            onAnswer={(text) => {
+              // Keep the card (and the typed answer) when the send failed.
+              if (answerAgentQuestion(text) === false) return false
+              setAgentPendingQuestion(null)
+            }}
+          />
         )}
         {isThinking && (
           <div className="flex items-start gap-0 sm:gap-3 w-full">
@@ -1017,22 +1232,24 @@ const ChatArea = () => {
           activity={currentTurnIsSleeping(messages) ? 'sleeping' : undefined}
           appName={appName}
         />
-        {/* Sentinel for auto-scroll */}
-        <div ref={endRef} />
+        {/* On phones this space keeps the last message clear of the floating feedback button. */}
+        <div className="chat-scroll-sentinel" />
       </main>
 
       {/* Follow-up suggestion buttons */}
       {followUpSuggestions.length > 0 && !isThinking && !isStreaming && (
-        <div className="px-2 sm:px-4 py-1 flex-shrink-0">
+        <div className="followup-chips px-2 sm:px-4 py-1 flex-shrink-0">
           <div className="flex gap-2 overflow-x-auto scrollbar-hide ml-0 sm:ml-11">
             {followUpSuggestions.map((question, idx) => (
               <button
                 key={`${idx}-${question.substring(0, 20)}`}
                 onClick={() => {
-                  setFollowUpSuggestions([])
-                  sendChatMessage(question)
+                  if (sendChatMessage(question)) {
+                    resumeFollowing()
+                    setFollowUpSuggestions([])
+                  }
                 }}
-                className="text-sm px-3 py-1 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white border border-gray-600 hover:border-gray-500 rounded-full transition-colors whitespace-nowrap flex-shrink-0"
+                className="text-sm px-3 py-1 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-gray-50 border border-gray-600 hover:border-gray-500 rounded-full transition-colors whitespace-nowrap flex-shrink-0"
               >
                 {question}
               </button>
@@ -1045,7 +1262,7 @@ const ChatArea = () => {
   <footer
         ref={composerRef}
         data-testid="composer-footer"
-        className="p-4 border-t border-gray-700 flex-shrink-0"
+        className="atlas-composer-plate p-4 border-t border-gray-700 flex-shrink-0"
       >
         <div className="max-w-4xl mx-auto w-full composer-stack">
           <div className="composer-aux">
@@ -1059,62 +1276,74 @@ const ChatArea = () => {
               when no static model exists at all; a mixed deployment always
               has a default selected. */}
           {isConnected && !currentModel && models.length === 0 && llmGateways?.length > 0 && (
-            <div
-              className="mb-2 px-3 py-2 bg-blue-900/30 border border-blue-600/50 rounded-lg flex items-center gap-2 text-blue-200 text-sm"
-              role="status"
-              data-testid="choose-team-model-hint"
-            >
+            <ComposerNotice tone="info" role="status" data-testid="choose-team-model-hint">
               <span>
                 Choose a model to start chatting: open the model selector and pick one of
                 your LiteLLM teams, then a model that team may call.
               </span>
-            </div>
+            </ComposerNotice>
           )}
-          {!isConnected && (
-            <div
-              className="mb-2 px-3 py-2 bg-red-900/40 border border-red-600/50 rounded-lg flex items-center gap-2 text-red-300 text-sm"
-              role="status"
-              data-testid="ws-disconnected-banner"
-            >
-              <WifiOff className="w-4 h-4 flex-shrink-0" />
+          {(!isConnected || authRequired) && (
+            <ComposerNotice tone="danger" icon={WifiOff} role="status" data-testid="ws-disconnected-banner">
               {sessionEnded ? (
                 <span data-testid="session-ended-banner">
                   Your session ended.{' '}
                   <a
                     href={`/auth/oidc/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`}
-                    className="underline font-medium hover:text-red-200"
+                    className="underline font-medium hover:decoration-2"
                     data-testid="session-signin-link"
+                    onClick={(event) => {
+                      // Through the recovery action, so the open conversation
+                      // is kept across the sign-in (issue #1266).
+                      if (!reauthenticate) return
+                      event.preventDefault()
+                      reauthenticate(event.currentTarget.getAttribute('href'))
+                    }}
                   >
                     Sign in again
                   </a>{' '}
                   to continue chatting.
+                </span>
+              ) : authRequired ? (
+                // Issue #1266: the login expired and the automatic sign-in
+                // redirect was held back (it already ran moments ago). The
+                // conversation on screen is kept across the sign-in.
+                <span data-testid="auth-required-banner">
+                  Your session expired.{' '}
+                  <button
+                    type="button"
+                    onClick={() => reauthenticate?.()}
+                    className="underline font-medium hover:text-red-200"
+                    data-testid="auth-signin-button"
+                  >
+                    Sign in again
+                  </button>{' '}
+                  to continue. This conversation will be kept.
                 </span>
               ) : (
                 <span>
                   Disconnected from server{connectionStatus ? ` (${connectionStatus})` : ''}. Messages can't be sent until the connection is restored.
                 </span>
               )}
-            </div>
+            </ComposerNotice>
           )}
 
           {/* Warning: tools selected but model doesn't support tools */}
           {selectedTools.size > 0 && !currentModelSupportsTools && (
-            <div className="mb-2 px-3 py-2 bg-yellow-900/40 border border-yellow-600/50 rounded-lg flex items-center gap-2 text-yellow-300 text-sm">
-              <Wrench className="w-4 h-4 flex-shrink-0" />
+            <ComposerNotice tone="warning" icon={Wrench}>
               <span>
                 <strong>{currentModelLabel}</strong> does not support tool/function calling. Selected tools will be ignored. Switch to a tool-capable model to use tools.
               </span>
-            </div>
+            </ComposerNotice>
           )}
 
           {/* Warning: images uploaded but model doesn't support vision */}
           {Object.keys(uploadedFiles).some(f => isImageFile(f)) && !currentModelSupportsVision && (
-            <div className="mb-2 px-3 py-2 bg-yellow-900/40 border border-yellow-600/50 rounded-lg flex items-center gap-2 text-yellow-300 text-sm">
-              <Image className="w-4 h-4 flex-shrink-0" />
+            <ComposerNotice tone="warning" icon={Image}>
               <span>
                 <strong>{currentModelLabel}</strong> does not support vision/image input. Uploaded images will be listed as file references but cannot be visually analyzed. Switch to a vision-capable model for image analysis.
               </span>
-            </div>
+            </ComposerNotice>
           )}
 
           {/* A running agent is easy to lose once the transcript is scrolled
@@ -1153,83 +1382,13 @@ const ChatArea = () => {
               shortens the copy but keeps the state, the model requirement, and
               both actions. */}
           {agentModeAvailable && agentModeEnabled && effectiveToolCount === 0 && (
-            <div
-              className="mb-2 px-3 py-3 bg-amber-950/50 border-2 border-amber-500/70 rounded-lg text-amber-100"
-              data-testid="agent-mode-no-tools-banner"
-            >
-              <div className="flex items-start gap-3">
-                <Sparkles className="w-5 h-5 flex-shrink-0 mt-0.5 text-amber-300" aria-hidden="true" />
-                <div className="flex-1 min-w-0">
-                  {/* Only the title is announced; the explanation and buttons
-                      are reachable but not re-read on every change. */}
-                  <p className="text-sm font-semibold text-amber-200" role="status">
-                    {features?.tools
-                      ? 'Agent Mode is on, but no tools are selected'
-                      : 'Agent Mode is on, but tools are disabled'}
-                  </p>
-                  {/* The title and actions stay put on short viewports; only the
-                      explanation scrolls, so the composer never gets pushed
-                      off screen and the tools action stays reachable. */}
-                  <div
-                    data-testid="agent-mode-no-tools-detail"
-                    className="max-h-24 overflow-y-auto custom-scrollbar sm:max-h-none sm:overflow-visible"
-                  >
-                    {!features?.tools ? (
-                      // Nothing to select and no model to switch for, so the
-                      // tool and model guidance would only be noise here.
-                      <p className="mt-1 text-sm text-amber-100/90">
-                        Tools are disabled for this deployment, so messages run as normal chat.
-                      </p>
-                    ) : (
-                      <>
-                        {reduceHelpText ? (
-                          <p className="mt-1 text-sm text-amber-100/90">
-                            Select at least one tool to let the assistant take multiple steps.
-                          </p>
-                        ) : (
-                          <p className="mt-1 text-sm text-amber-100/90">
-                            Agent Mode lets the assistant take multiple steps: it calls the tools you
-                            select, inspects the results, and continues until the task is done. With no
-                            tools selected, this chat behaves like normal chat.
-                          </p>
-                        )}
-                        <p className={reduceHelpText ? 'mt-1 text-sm text-amber-100/90' : 'mt-1.5 text-sm text-amber-100/90'}>
-                          You also need a tool-capable model.
-                          {currentModelToolSupport === true && (
-                            <> <strong>{currentModelLabel}</strong> supports tools.</>
-                          )}
-                          {currentModelToolSupport === false && (
-                            <>
-                              {' '}<strong>{currentModelLabel}</strong> does not support tools, so switch
-                              to a tool-capable model to use Agent Mode.
-                            </>
-                          )}
-                        </p>
-                      </>
-                    )}
-                  </div>
-                  <div className="mt-2 flex flex-wrap items-center gap-2">
-                    {features?.tools && (
-                      <button
-                        type="button"
-                        onClick={() => openSettingsPanel({ tab: 'tools' })}
-                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-gray-950 text-xs font-semibold transition-colors"
-                      >
-                        <Wrench className="w-3.5 h-3.5" aria-hidden="true" />
-                        Choose tools
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setAgentModeEnabled(false)}
-                      className="px-1.5 py-1 text-xs text-amber-200 underline decoration-dotted hover:text-amber-100 transition-colors"
-                    >
-                      Turn off Agent Mode
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
+            <AgentModeNoToolsBanner
+              toolsEnabled={!!features?.tools}
+              reduceHelpText={reduceHelpText}
+              currentModelToolSupport={currentModelToolSupport}
+              currentModelLabel={currentModelLabel}
+              onTurnOff={() => setAgentModeEnabled(false)}
+            />
           )}
 
           {/* Uploaded Files Display. The count used to be repeated again under
@@ -1257,8 +1416,8 @@ const ChatArea = () => {
                 {fileExtraction?.enabled && (() => {
                   const GlobalIcon = extractModeIcon(globalExtractMode)
                   const modeColors = {
-                    full: 'bg-green-600/20 text-green-400 hover:bg-green-600/30',
-                    preview: 'bg-blue-600/20 text-blue-400 hover:bg-blue-600/30',
+                    full: 'bg-green-600/20 atlas-fg-success hover:bg-green-600/30',
+                    preview: 'bg-blue-600/20 atlas-fg-info hover:bg-blue-600/30',
                     none: 'bg-gray-700 text-gray-400 hover:bg-gray-600'
                   }
                   return (
@@ -1325,13 +1484,13 @@ const ChatArea = () => {
                   const supportsExtraction = canExtractFile(filename)
                   const mode = fileData.extractMode || 'none'
                   const borderColors = {
-                    full: 'bg-green-900/30 border border-green-600/50',
-                    preview: 'bg-blue-900/30 border border-blue-600/50',
+                    full: 'atlas-notice-success border',
+                    preview: 'atlas-notice-info border',
                     none: 'bg-gray-700'
                   }
                   const iconColors = {
-                    full: 'text-green-400 hover:text-green-300',
-                    preview: 'text-blue-400 hover:text-blue-300',
+                    full: 'atlas-fg-success hover:opacity-80',
+                    preview: 'atlas-fg-info hover:opacity-80',
                     none: 'text-gray-500 hover:text-gray-400'
                   }
                   const ModeIcon = extractModeIcon(mode)
@@ -1352,7 +1511,7 @@ const ChatArea = () => {
                           <ModeIcon className="w-3 h-3" />
                         </button>
                       )}
-                      <span className="text-gray-200 min-w-0 truncate" title={filename}>{filename}</span>
+                      <span className={`min-w-0 truncate ${supportsExtraction && mode !== 'none' ? '' : 'text-gray-200'}`} title={filename}>{filename}</span>
                       <button
                         onClick={() => removeFile(filename)}
                         className="text-gray-400 hover:text-red-400 transition-colors flex-shrink-0"
@@ -1368,54 +1527,67 @@ const ChatArea = () => {
           </div>
 
           <div className="composer-pinned">
-          <form onSubmit={handleSubmit} className="flex flex-col gap-2">
-            <div className="flex gap-3">
-              <button
-                type="button"
-                onClick={triggerFileUpload}
-                className="px-4 py-3 min-w-[48px] min-h-[48px] bg-gray-700 hover:bg-gray-600 text-gray-300 rounded-lg flex items-center justify-center transition-colors flex-shrink-0"
-                title="Upload files"
-                aria-label="Upload files"
+          {/* One composer box (issue #1268), the way Claude and ChatGPT lay it
+              out: the message box spans the full width on top and every
+              control sits on one compact toolbar beneath it. The textarea is
+              rendered once and never moves between parents -- the compact
+              and the expanded look differ only in CSS (index.css,
+              .composer-shell) -- so focus, the caret, the on-screen keyboard
+              and a dictation in progress survive the change.
+              The box answers its own width with a container query, not the
+              viewport, so a narrow desktop window, a split screen or an open
+              canvas get the same narrow layout as a phone.
+              The <form> wraps only the message box. The toolbar is outside
+              it and Send submits through its form attribute: the selectors'
+              own buttons (several without type="button") and the context
+              meter's compaction form must never submit the chat draft. */}
+            <div
+              data-testid="composer-shell"
+              data-has-text={inputValue.length > 0 ? 'true' : 'false'}
+              onClick={(event) => {
+                // A tap on the box's own padding (not on a control) goes to
+                // the message box, like a single large input.
+                if (event.target === event.currentTarget) textareaRef.current?.focus()
+              }}
+              className={`composer-shell rounded-xl border transition-colors ${
+                hasSlashCommand
+                  ? 'border-yellow-500 bg-yellow-900/10 focus-within:ring-2 focus-within:ring-yellow-500'
+                  : hasFileReference
+                  ? 'border-green-500 bg-green-900/10 focus-within:ring-2 focus-within:ring-green-500'
+                  : 'border-gray-600 bg-gray-800 focus-within:ring-2 focus-within:ring-blue-500 focus-within:border-transparent'
+              }`}
+            >
+              <form
+                id={COMPOSER_FORM_ID}
+                onSubmit={handleSubmit}
+                className="composer-input composer-form relative min-w-0"
               >
-                <Paperclip className="w-5 h-5" />
-              </button>
-              {/* Gate on the run-in-flight signals, NOT the live agentModeEnabled
-                  toggle: agent mode can be flipped off mid-run (Ctrl+Alt+A / the
-                  toggle button), and the user must still be able to stop a
-                  running agent. isAgentRunning is only ever set on an agent-mode
-                  send and agentPendingQuestion is agent-specific, so neither
-                  fires during a normal chat turn. */}
-              {agentRunActive && (
-                <button
-                  type="button"
-                  onClick={stopAgent}
-                  className="px-4 py-3 min-w-[48px] min-h-[48px] bg-red-700 hover:bg-red-600 text-white rounded-lg flex items-center justify-center transition-colors flex-shrink-0"
-                  title="Stop agent"
-                  aria-label="Stop agent"
-                >
-                  <Square className="w-5 h-5" />
-                </button>
-              )}
-              <div className="flex-1 relative">
               <textarea
                 ref={textareaRef}
                 value={inputValue}
                 onChange={handleInputChange}
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
-                onFocus={() => setComposerFocused(true)}
-                onBlur={() => setComposerFocused(false)}
+                onBlur={() => {
+                  // Focused, a narrow composer has a two-line minimum and the
+                  // auto-resize stores that height inline. An empty box drops
+                  // it on blur so it returns to one line.
+                  if (!textareaRef.current?.value) resetComposerHeight(textareaRef.current, messagesRef.current)
+                }}
+                aria-describedby="composer-keyboard-help"
                 placeholder={isMobile ? "Type a message..." : "Type a message... (/ or @ for help)"}
+                aria-label="Message"
                 rows={1}
-                className={`w-full px-4 py-3 bg-gray-800 rounded-lg text-gray-200 placeholder-gray-400 resize-none focus:outline-none focus:ring-2 focus:border-transparent ${
-                  hasSlashCommand
-                    ? 'border-2 border-yellow-500 focus:ring-yellow-500 bg-yellow-900/10'
-                    : hasFileReference
-                    ? 'border-2 border-green-500 focus:ring-green-500 bg-green-900/10'
-                    : 'border border-gray-600 focus:ring-blue-500'
-                }`}
-                style={{ minHeight: '48px', maxHeight: `${COMPOSER_MAX_HEIGHT}px` }}
+                className="composer-textarea block w-full bg-transparent text-gray-200 placeholder-gray-400 resize-none focus:outline-none"
+                style={{ maxHeight: COMPOSER_MAX_HEIGHT_CSS }}
               />
+              {/* The visible newline hint was removed (issue #1270) so the
+                  composer stays uncluttered; screen readers still hear the
+                  shortcut when the message box takes focus. */}
+              <span id="composer-keyboard-help" className="sr-only">
+                Enter sends the message, or picks the highlighted suggestion
+                when a suggestion list is open. Shift+Enter adds a new line.
+              </span>
               
               {/* Tool Autocomplete Dropdown */}
               {showToolAutocomplete && filteredTools.length > 0 && (
@@ -1472,45 +1644,135 @@ const ChatArea = () => {
                   ))}
                 </div>
               )}
+              </form>
+              {/* The toolbar under the message box. Left: attach and the chat
+                  settings (model, tools, prompt, context); the settings group
+                  is the flexible item and its model pill truncates, so long
+                  model names and many tools never take width from the message
+                  box above. Right: dictation, stop and send, where the thumb
+                  is. On phones a settings panel opens from this whole row
+                  (composer-toolbar-row in index.css) so it uses the full
+                  width. */}
+              <div className="composer-toolbar-row">
+                <button
+                  type="button"
+                  onClick={triggerFileUpload}
+                  className={`composer-icon-button bg-transparent hover:bg-gray-700 text-gray-300 ${FOCUS_RING}`}
+                  title="Upload files"
+                  aria-label="Upload files"
+                >
+                  <Paperclip className="w-5 h-5" aria-hidden="true" />
+                </button>
+                {/* Chat-bar controls (issue #839 review): the model, tools, and
+                    prompts are all changed from where the work happens instead
+                    of from the top bar. Panels open upward because the
+                    composer is pinned to the bottom of the viewport and a
+                    downward panel is clipped by the chat area's
+                    overflow-hidden root. A wide composer lets the settings
+                    wrap onto a second line rather than run into dictation and
+                    Send (a long model or prompt name); a narrow one keeps
+                    them on one row of compact pills that scrolls sideways as
+                    a last resort (index.css). */}
+                <div role="group" aria-label="Chat controls" className="composer-toolbar flex items-center gap-2 flex-wrap min-w-0 flex-1">
+                  <ModelSelector />
+                  <ToolSelector />
+                  {/* The header already has a workspace switcher. On a short
+                      window the second one is the duplicate that crowded the
+                      transcript (issue #1135); tall windows keep it here
+                      (issue #839). Narrow composers skip it too (CSS): the
+                      one-row toolbar has no room for it. */}
+                  {features?.workspaces && !shortViewport && (
+                    <div className="composer-workspace hidden sm:block">
+                      <WorkspaceSelector placement="up" />
+                    </div>
+                  )}
+                  <PromptSelector />
+                  {/* Context meter (issue #877) sits on this row with the
+                      model and prompt. */}
+                  <ContextUsageMeter
+                    contextCompaction={contextCompaction}
+                    disabled={!isConnected || isThinking || isStreaming || isAgentRunning}
+                  />
+                </div>
+                <div className="composer-actions flex items-center gap-1.5 flex-shrink-0">
+                  {/* Keyed on navigation: New Chat or opening another
+                      conversation remounts the button, which cancels a
+                      recording or a pending transcription and releases the
+                      microphone. Speech meant for one conversation must not
+                      land in the next one's draft. */}
+                  {audioControls.stt.visible && (
+                    <DictationButton
+                      key={conversationNavigationVersion}
+                      onTranscript={insertDictation}
+                      maxDurationSeconds={audioControls.stt.max_duration_seconds}
+                      maxAudioBytes={audioControls.stt.max_audio_bytes}
+                      acceptedMediaTypes={audioControls.stt.accepted_media_types}
+                      complianceLevel={audioControls.complianceLevel}
+                    />
+                  )}
+                  {/* Gate on the run-in-flight signals, NOT the live
+                      agentModeEnabled toggle: agent mode can be flipped off
+                      mid-run (Ctrl+Alt+A / the toggle button), and the user
+                      must still be able to stop a running agent.
+                      isAgentRunning is only ever set on an agent-mode send and
+                      agentPendingQuestion is agent-specific, so neither fires
+                      during a normal chat turn.
+                      On phones this is the single stop control: it is in the
+                      pinned composer, so it cannot scroll out of view the way
+                      the capped aux stack above can, and the status row hides
+                      its own Stop there. */}
+                  {agentRunActive && (
+                    <button
+                      type="button"
+                      onClick={stopAgent}
+                      className={`composer-stop-button composer-icon-button border border-red-500/70 bg-transparent hover:bg-red-900/40 text-red-300 ${FOCUS_RING}`}
+                      title="Stop agent"
+                      aria-label="Stop agent"
+                    >
+                      <Square className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  )}
+                  {/* Same turn-shape gate as the agent Stop button above: a
+                      turn that entered as an agent run (isAgentRunning) keeps
+                      Send up so the next message steers the loop (#824), and
+                      one that entered as a plain turn gets Stop-streaming.
+                      Keyed on the mode the turn actually entered -- NOT the
+                      live agentModeEnabled toggle: with agent mode defaulting
+                      on, a no-tools turn runs as a plain chat, and gating on
+                      the toggle here used to leave Send enabled during
+                      generation, so a second submission could start another
+                      untracked task against the same session (#849 review). */}
+                  {(isThinking || isStreaming) && !isAgentRunning ? (
+                    <button
+                      type="button"
+                      onClick={stopStreaming}
+                      className={`composer-icon-button bg-red-700 hover:bg-red-600 text-white ${FOCUS_RING}`}
+                      title="Stop streaming"
+                      aria-label="Stop streaming"
+                    >
+                      <Square className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      form={COMPOSER_FORM_ID}
+                      disabled={!canSend}
+                      title="Send message"
+                      aria-label="Send message"
+                      data-testid="send-button"
+                      className={`composer-icon-button ${FOCUS_RING} ${
+                        canSend
+                          ? 'atlas-theme-accent-fill bg-blue-600 hover:bg-blue-700 text-white'
+                          : 'bg-gray-700 text-gray-400 cursor-not-allowed'
+                      }`}
+                    >
+                      <Send className="w-5 h-5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
-            {/* Same turn-shape gate as the agent Stop button above: a turn
-                that entered as an agent run (isAgentRunning) keeps Send up so
-                the next message steers the loop (#824), and one that entered
-                as a plain turn gets Stop-streaming. Keyed on the mode the
-                turn actually entered -- NOT the live agentModeEnabled toggle:
-                with agent mode defaulting on, a no-tools turn runs as a plain
-                chat, and gating on the toggle here used to leave Send enabled
-                during generation, so a second submission could start another
-                untracked task against the same session (#849 review). */}
-            {(isThinking || isStreaming) && !isAgentRunning ? (
-              <button
-                type="button"
-                onClick={stopStreaming}
-                className="px-5 py-3 min-w-[56px] min-h-[48px] bg-red-700 hover:bg-red-600 text-white rounded-lg flex items-center justify-center transition-colors flex-shrink-0"
-                title="Stop streaming"
-                aria-label="Stop streaming"
-              >
-                <Square className="w-5 h-5" />
-              </button>
-            ) : (
-              <button
-                type="submit"
-                disabled={!canSend}
-                title="Send message"
-                aria-label="Send message"
-                data-testid="send-button"
-                className={`px-5 py-3 min-w-[56px] min-h-[48px] rounded-lg flex items-center justify-center transition-colors flex-shrink-0 ${
-                  canSend
-                    ? 'bg-blue-600 hover:bg-blue-700 text-white'
-                    : 'bg-gray-700 text-gray-400 cursor-not-allowed'
-                }`}
-              >
-                <Send className="w-6 h-6" />
-              </button>
-            )}
-          </div>
-          </form>
-          
+
           {/* Hidden file input */}
           <input
             ref={fileInputRef}
@@ -1520,32 +1782,6 @@ const ChatArea = () => {
             className="hidden"
             accept=".pdf,.txt,.doc,.docx,.jpg,.jpeg,.png,.gif,.tif,.tiff,.csv,.xlsx,.xls,.json,.md,.log"
           />
-          
-          <div className="flex items-center justify-between mt-2 text-xs text-gray-400">
-            {/* Chat-bar controls (issue #839 review): the model, tools, and
-                prompts are all changed from where the work happens instead of
-                from the top bar. The workspace panel opens upward because this
-                row is pinned to the bottom of the viewport and a downward
-                panel is clipped by the chat area's overflow-hidden root. */}
-            <div role="group" aria-label="Chat controls" className="flex items-center gap-3 flex-wrap min-w-0">
-              <ModelSelector />
-              <ToolSelector />
-              {/* The header already has a workspace switcher. On a short window
-                  the second one is the duplicate that crowded the transcript
-                  (issue #1135); tall windows keep it here (issue #839). */}
-              {features?.workspaces && !shortViewport && <WorkspaceSelector placement="up" />}
-              <PromptSelector />
-              {/* Context meter (issue #877) sits on this row with the model
-                  and prompt. */}
-              <ContextUsageMeter
-                contextCompaction={contextCompaction}
-                disabled={!isConnected || isThinking || isStreaming || isAgentRunning}
-              />
-              {(!shortViewport || composerFocused) && (
-                <span className="hidden sm:inline">Press Shift + Enter for new line</span>
-              )}
-            </div>
-          </div>
           </div>
         </div>
       </footer>

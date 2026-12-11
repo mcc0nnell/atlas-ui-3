@@ -14,6 +14,7 @@ import {
 } from '../utils/searchToolAvailability'
 import { useEscapeKey } from '../hooks/useEscapeKey'
 import { FOCUS_RING } from '../utils/focusRing'
+import { subagentToolLabel } from '../constants/atlasTools'
 import ToolsSettingsIcon from './ToolsSettingsIcon'
 
 // Descriptions are the point of this menu -- the reviewer's complaint was a
@@ -122,11 +123,13 @@ const ToolSelector = () => {
       .map(server => {
         const detailed = server.tools_detailed || []
         const rows = (server.tools || []).map(name => ({
-          name,
+          // Subagent tools are listed by what they do (#1141).
+          name: subagentToolLabel(`${server.server}_${name}`) || name,
           key: `${server.server}_${name}`,
           description: summarize(detailed.find(t => t.name === name)?.description),
         })).filter(row => !needle
           || row.name.toLowerCase().includes(needle)
+          || row.key.toLowerCase().includes(needle)
           || row.description.toLowerCase().includes(needle)
           || String(server.server).toLowerCase().includes(needle))
         return { server: server.server, rows }
@@ -156,15 +159,15 @@ const ToolSelector = () => {
     + (searchAutoEnabled && !isSearchSelected(selectedTools) ? 1 : 0)
 
   return (
-    <div ref={dropdownRef} className="relative">
+    <div ref={dropdownRef} className="composer-toolbar-anchor relative">
       <button
         type="button"
         ref={triggerRef}
         onPointerDown={(e) => { lastPointerRef.current = { type: e.pointerType, at: Date.now() } }}
         onPointerCancel={() => { lastPointerRef.current = null }}
         onClick={handleTriggerClick}
-        className={`flex items-center gap-1 text-xs rounded transition-colors ${FOCUS_RING} ${
-          isOpen || selectedCount > 0 ? 'text-blue-400 hover:text-blue-300' : 'text-gray-400 hover:text-blue-400'
+        className={`flex items-center gap-1 text-xs rounded transition-colors flex-shrink-0 max-sm:h-8 max-sm:px-2 max-sm:bg-gray-700/70 ${FOCUS_RING} ${
+          isOpen || selectedCount > 0 ? 'atlas-fg-info hover:underline' : 'text-gray-400 hover:text-gray-100'
         }`}
         title="Choose which tools the model can use"
         aria-expanded={isOpen}
@@ -172,10 +175,15 @@ const ToolSelector = () => {
         aria-controls={isOpen ? popoverId : undefined}
       >
         <Wrench className="w-3 h-3" aria-hidden="true" />
-        <span className="underline decoration-dotted">
-          {selectedCount > 0 ? `${selectedCount} tool${selectedCount === 1 ? '' : 's'}` : 'Tools'}
+        {/* In a narrow composer the count stands alone ("3"); the word stays
+            for screen readers (composer-narrow-sr in index.css), so the
+            pill does not wrap onto two lines or squeeze the model name. */}
+        <span className="underline decoration-dotted whitespace-nowrap">
+          {selectedCount > 0
+            ? <>{selectedCount}<span className="composer-narrow-sr">{` tool${selectedCount === 1 ? '' : 's'}`}</span></>
+            : 'Tools'}
         </span>
-        <ChevronDown aria-hidden="true" className={`w-3 h-3 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+        <ChevronDown aria-hidden="true" className={`composer-xnarrow-hide w-3 h-3 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
       </button>
 
       {isOpen && (
@@ -183,7 +191,7 @@ const ToolSelector = () => {
           id={popoverId}
           role="dialog"
           aria-label="Tools"
-          className="absolute bottom-full left-0 mb-1 w-96 max-w-[90vw] bg-gray-800 border border-gray-600 rounded-lg shadow-lg max-h-96 overflow-y-auto z-50"
+          className="composer-toolbar-popover absolute bottom-full left-0 mb-1 w-96 max-w-[90vw] bg-gray-800 border border-gray-600 rounded-lg shadow-lg max-h-96 overflow-y-auto z-50"
         >
           <div className="p-2 border-b border-gray-700 sticky top-0 bg-gray-800">
             <div className="relative">
@@ -228,20 +236,20 @@ const ToolSelector = () => {
                       ? (explicit ? SEARCH_EXPLICIT_REMOVE_TITLE : SEARCH_AUTO_ENABLED_SELECT_TITLE)
                       : `${isOn ? 'Turn off' : 'Turn on'} ${row.name}`}
                     className={`w-full px-3 py-2 text-left flex items-start gap-2 border-b border-gray-700 last:border-b-0 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-400 ${
-                      isOn ? 'bg-blue-900/30 hover:bg-blue-900/40' : 'hover:bg-gray-700'
+                      isOn ? 'atlas-notice-info' : 'hover:bg-gray-700'
                     }`}
                   >
-                    <Wrench aria-hidden="true" className={`w-3.5 h-3.5 mt-0.5 flex-shrink-0 ${isOn ? 'text-blue-400' : 'text-gray-500'}`} />
+                    <Wrench aria-hidden="true" className={`w-3.5 h-3.5 mt-0.5 flex-shrink-0 ${isOn ? 'atlas-fg-info' : 'text-gray-400'}`} />
                     <span className="flex-1 min-w-0">
                       <span className="block text-sm text-gray-200 break-words">{row.name}</span>
                       {row.description && (
                         <span className="block text-xs text-gray-400 break-words">{row.description}</span>
                       )}
                       {autoEnabled && (
-                        <span className="block text-xs text-blue-300 break-words">{SEARCH_AUTO_ENABLED_NOTE}</span>
+                        <span className="block text-xs atlas-fg-info break-words">{SEARCH_AUTO_ENABLED_NOTE}</span>
                       )}
                       {autoEnabled && explicit && (
-                        <span className="block text-xs text-blue-300 break-words">{SEARCH_EXPLICIT_NOTE}</span>
+                        <span className="block text-xs atlas-fg-info break-words">{SEARCH_EXPLICIT_NOTE}</span>
                       )}
                     </span>
                     {/* Toggle, not a checkbox: the reviewer asked for tools that
@@ -249,7 +257,7 @@ const ToolSelector = () => {
                     <span
                       aria-hidden="true"
                       className={`mt-0.5 w-8 h-4 rounded-full flex-shrink-0 relative transition-colors ${
-                        isOn ? 'bg-blue-600' : 'bg-gray-600'
+                        isOn ? 'bg-blue-600 text-white' : 'bg-gray-600'
                       }`}
                     >
                       <span className={`absolute top-0.5 w-3 h-3 bg-white rounded-full transition-all ${isOn ? 'left-4' : 'left-0.5'}`} />

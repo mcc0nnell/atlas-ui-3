@@ -1,6 +1,6 @@
 # Administrator's Guide
 
-Last updated: 2026-10-29
+Last updated: 2026-11-04
 
 For administrators responsible for deploying, configuring, and managing Atlas UI 3.
 
@@ -31,6 +31,10 @@ For administrators responsible for deploying, configuring, and managing Atlas UI
 
 - [File Storage (S3)](file-storage.md) - Configuring S3-compatible object storage
 - [Session Store](session-store.md) - Process-local or shared Redis session repository, reconnect to any replica, outage behavior
+- [Deploying with Helm](helm-chart.md) - The `deploy/helm` chart: values, secrets, config files, bundled or external PostgreSQL/Redis, ingress/OpenShift, scaling guards
+- [Multi-Replica Staging on Kubernetes/OpenShift](kubernetes-staging.md) - Three API replicas on shared Redis/PostgreSQL/S3: overlay, lock-serialized migrations, probes, validation and failover drills
+- [Hardened Container Image](hardened-image.md) - Distroless nonroot image (`Dockerfile.hardened`) with no shell or package manager and opt-in stdio MCP servers
+- [Multi-Replica Observability and Failure Exercises](multi-replica-observability.md) - Per-replica run/dependency metrics, `[COORD]` logs, and pod-deletion, Redis/PostgreSQL outage and rollout exercises with expected behavior
 - [Troubleshooting File Access](troubleshooting-file-access.md) - Common file-access issues for MCP servers
 
 ## Operations
@@ -49,3 +53,4 @@ For administrators responsible for deploying, configuring, and managing Atlas UI
 - [Help Page](help-config.md) - Customizing the Help/About content
 - [Splash Screen](splash-config.md) - Configuring the startup splash screen
 - [Personas](personas.md) - Preconfigured system prompts loaded from markdown files
+- [Dictation and Read-Aloud](audio-stt-tts.md) - Optional speech-to-text and text-to-speech over OpenAI-compatible audio endpoints (Speaches, a gateway): settings, button defaults, limits, retention

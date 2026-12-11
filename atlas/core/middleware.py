@@ -5,16 +5,115 @@ from typing import Optional
 from urllib.parse import urlencode
 
 from fastapi import Request
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
 from atlas.core.agent_runs_paths import is_agent_runs_path
 from atlas.core.auth import resolve_user_from_auth_header_async
 from atlas.core.capabilities import verify_file_token
+from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.infrastructure.app_factory import app_factory
 
 logger = logging.getLogger(__name__)
+
+
+def is_document_navigation(request: Request) -> bool:
+    """Whether the browser is loading a page, as opposed to a sub-resource.
+
+    Only a top-level page load may be answered with a redirect to sign in.
+    A stylesheet, script, image or ``fetch()`` that is redirected ends up at
+    the identity provider, where the browser blocks it (the CSP violation
+    reported in issue #1266) -- and with OIDC login enabled every such
+    redirect also starts a login flow of its own, overwriting the state of
+    the one the page navigation started, so that login then fails its state
+    check. Those requests get a 401 instead; the page decides how to sign in.
+
+    Decided from the Fetch Metadata headers every current browser sends. A
+    client that sends none (an older browser, curl) keeps the redirect it
+    always got.
+
+    A frame load (``Sec-Fetch-Dest: iframe``/``frame``) is not a document
+    navigation either, so an unauthenticated Atlas page embedded in an iframe
+    gets a 401 rather than the sign-in redirect. Deliberate: identity
+    providers generally refuse to be framed, and a login started in a frame
+    would overwrite the state of one running in the top-level window. See
+    "Embedding Atlas in an iframe" in docs/admin/authentication.md.
+    """
+    mode = request.headers.get("sec-fetch-mode")
+    if mode is None:
+        return True
+    if mode != "navigate":
+        return False
+    return request.headers.get("sec-fetch-dest") in (None, "document")
+
+
+def _without_query(url: str) -> str:
+    """The URL for a log line, without its query string or fragment.
+
+    A redirect target carries the original page URL (``next=...``), whose
+    query may hold tokens or personal data that do not belong in a log.
+    """
+    return url.split("?", 1)[0].split("#", 1)[0]
+
+
+# Seconds a client should wait before retrying while the shared OIDC session
+# store is unreachable.
+AUTH_STORE_RETRY_AFTER_SECONDS = 5
+
+
+_AUTH_STORE_UNAVAILABLE_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Temporarily unavailable</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="10"></head>
+<body style="font-family: sans-serif; max-width: 36rem; margin: 4rem auto; padding: 0 1rem;">
+<h1>Temporarily unavailable</h1>
+<p>Atlas cannot check your sign-in right now. You are still signed in; this
+page will retry on its own in a few seconds.</p>
+<p><a href="">Retry now</a></p>
+</body>
+</html>
+"""
+
+
+def auth_store_unavailable_response(request: Optional[Request] = None) -> Response:
+    """503 for a request whose OIDC session cannot be checked right now.
+
+    Fail closed, but never as a 401 or a sign-in redirect: the session may be
+    perfectly valid, and sending the browser to the identity provider on every
+    store hiccup is the login loop issue #1292 describes. The cookie is left
+    alone so the session works again as soon as the store answers. A page
+    navigation gets a small self-contained page that retries itself (against
+    Atlas, never the identity provider); everything else gets JSON.
+    """
+    headers = {
+        "Cache-Control": "no-store",
+        "Retry-After": str(AUTH_STORE_RETRY_AFTER_SECONDS),
+    }
+    if (
+        request is not None
+        and not request.url.path.startswith("/api/")
+        and is_document_navigation(request)
+    ):
+        return HTMLResponse(_AUTH_STORE_UNAVAILABLE_PAGE, status_code=503, headers=headers)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Authentication service temporarily unavailable. Please retry shortly."},
+        headers={
+            "Cache-Control": "no-store",
+            "Retry-After": str(AUTH_STORE_RETRY_AFTER_SECONDS),
+        },
+    )
+
+
+def unauthorized_json(detail: str) -> JSONResponse:
+    """A 401 that no cache may keep: a stale one would outlive a fresh login."""
+    return JSONResponse(
+        status_code=401,
+        content={"detail": detail},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
@@ -75,6 +174,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
         absent, or no live session backs the cookie. The caller then falls
         through to the header-based path -- unless header auth is disabled, in
         which case the request is unauthenticated.
+
+        Raises ``OIDCSessionStoreUnavailable`` when the session store cannot
+        answer; the cookie is then kept, because the session may well be
+        valid -- only an authoritative "no such session" clears it.
         """
         if not self.oidc_enabled:
             return None
@@ -86,8 +189,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
         except (AssertionError, KeyError):
             # SessionMiddleware is not installed (or not outside this one).
             return None
+        if not session_id:
+            return None
         oidc_session = await get_refreshed_session(session_id)
-        if session_id and oidc_session is None:
+        if oidc_session is None:
+            # The shared store answered: the session ended (logout, expiry,
+            # refused refresh) on whichever replica handled it.
             request.session.pop(SESSION_COOKIE_KEY, None)
         return oidc_session.user_id if oidc_session else None
 
@@ -155,12 +262,24 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # An established OIDC login session authenticates the request on its
         # own, ahead of both the proxy-secret gate and the auth header. Atlas
         # terminated this login itself: the browser holds a signed cookie
-        # carrying an opaque id that only resolves against this process's
-        # session store, so reaching the backend directly does not let anyone
-        # forge one. That is strictly stronger than the header-spoofing
-        # protection the proxy secret exists to provide, which is what makes
-        # it safe to run OIDC mode with no reverse proxy in front.
-        oidc_user = await self._resolve_oidc_user(request)
+        # carrying an opaque id that only resolves against Atlas's own
+        # session store (in-process, or shared and encrypted in Redis), so
+        # reaching the backend directly does not let anyone forge one. That
+        # is strictly stronger than the header-spoofing protection the proxy
+        # secret exists to provide, which is what makes it safe to run OIDC mode with no reverse proxy in front.
+        from atlas.core.oidc.session_repository import OIDCSessionStoreUnavailable
+
+        try:
+            oidc_user = await self._resolve_oidc_user(request)
+        except OIDCSessionStoreUnavailable:
+            # Fail closed without ending the session: no identity is granted,
+            # and no other credential stands in for the one that could not be
+            # checked.
+            logger.warning(
+                "[AUTH] OIDC session store unavailable; refusing %s with 503",
+                sanitize_for_logging(request.url.path),
+            )
+            return auth_store_unavailable_response(request)
         if oidc_user:
             request.state.user_email = oidc_user
             request.state.auth_source = "oidc"
@@ -189,17 +308,14 @@ class AuthMiddleware(BaseHTTPMiddleware):
             proxy_secret_value = request.headers.get(self.proxy_secret_header)
 
             if not proxy_secret_value or proxy_secret_value != self.proxy_secret:
-                logger.warning(f"Invalid or missing proxy secret for {request.url.path}")
-                # Distinguish between API endpoints (return 401) and browser endpoints (redirect)
-                if request.url.path.startswith('/api/'):
-                    return JSONResponse(
-                        status_code=401,
-                        content={"detail": "Unauthorized: Invalid proxy secret"}
-                    )
-                else:
-                    return RedirectResponse(
-                        url=self._unauthenticated_redirect_url(request), status_code=302
-                    )
+                logger.warning("[AUTH] Invalid or missing proxy secret for %s", sanitize_for_logging(request.url.path))
+                # API endpoints and sub-resources get a 401; only a page
+                # navigation is redirected to sign in.
+                if request.url.path.startswith('/api/') or not is_document_navigation(request):
+                    return unauthorized_json("Unauthorized: Invalid proxy secret")
+                return RedirectResponse(
+                    url=self._unauthenticated_redirect_url(request), status_code=302
+                )
 
         # Check for capability token in /api/files/download/ (backward compatibility).
         # Browser requests normally authenticate via X-User-Email from nginx, but
@@ -259,17 +375,27 @@ class AuthMiddleware(BaseHTTPMiddleware):
         """401 for API callers, a redirect to sign in for browser navigation."""
         # /mcp/ paths are handled above (token-only auth), but included here
         # defensively for any future /mcp/ endpoints that reach this point.
+        # [AUTH] marks an authentication failure in the logs, so it is not
+        # mistaken for a connectivity problem ([CONN]) -- issue #1266.
         if request.url.path.startswith('/api/') or request.url.path.startswith('/mcp/'):
-            logger.warning(f"Missing authentication for API endpoint: {request.url.path}")
-            return JSONResponse(
-                status_code=401,
-                content={"detail": "Unauthorized"}
+            logger.warning("[AUTH] Missing authentication for API endpoint: %s", sanitize_for_logging(request.url.path))
+            return unauthorized_json("Unauthorized")
+        if not is_document_navigation(request):
+            # A sub-resource is never sent to the identity provider (see
+            # is_document_navigation); the page itself handles sign-in.
+            logger.warning(
+                "[AUTH] Missing authentication for sub-resource request: %s", sanitize_for_logging(request.url.path)
             )
+            return unauthorized_json("Unauthorized")
         redirect_target = self._unauthenticated_redirect_url(request)
         if self.header_auth_enabled:
-            logger.warning(f"Missing {self.auth_header_name}, redirecting to {redirect_target}")
+            logger.warning(
+                "[AUTH] Missing %s, redirecting to %s",
+                sanitize_for_logging(self.auth_header_name),
+                sanitize_for_logging(_without_query(redirect_target)),
+            )
         else:
-            logger.warning(f"No OIDC login session, redirecting to {redirect_target}")
+            logger.warning("[AUTH] No OIDC login session, redirecting to %s", sanitize_for_logging(_without_query(redirect_target)))
         return RedirectResponse(url=redirect_target, status_code=302)
 
     async def _finish(self, request: Request, call_next, user_email: str) -> Response:

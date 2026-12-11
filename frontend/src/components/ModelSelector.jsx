@@ -23,6 +23,7 @@ const ModelSelector = () => {
   const {
     models = [],
     llmGateways = [],
+    modelPickerOrder = 'models_first',
     user,
     currentModel,
     setCurrentModel,
@@ -84,6 +85,22 @@ const ModelSelector = () => {
   // The selected model can sit outside the filter (a persisted choice, or no
   // compliant replacement existed when the level changed). The list no longer
   // shows it, so flag it on the button instead of leaving it looking normal.
+  // llmconfig.yml `model_picker_order: gateways_first` puts the LiteLLM team
+  // pickers above the static models.
+  const gatewaysFirst = modelPickerOrder === 'gateways_first'
+  const gatewaySections = visibleGateways.map(gateway => (
+    <GatewayModelPicker
+      key={gateway.name}
+      gateway={gateway}
+      currentModel={currentModel}
+      onSelect={handleModelSelect}
+      user={user}
+      isModelVisible={isGatewayModelVisible}
+      showCompliance={complianceEnabled}
+      complianceLevels={complianceLevels}
+      placement={gatewaysFirst ? 'before_models' : 'after_models'}
+    />
+  ))
   const currentOutsideFilter = complianceFiltering && !!currentObj &&
     !isComplianceAccessible(complianceLevelFilter, classificationsOf(currentObj))
   const buttonTitle = currentModel
@@ -93,14 +110,14 @@ const ModelSelector = () => {
     : 'Select a model'
 
   return (
-    <div className="relative">
+    <div className="composer-toolbar-anchor composer-model-anchor relative min-w-0">
       <button
         type="button"
         ref={triggerRef}
         onClick={() => setDropdownOpen(!dropdownOpen)}
-        className={`flex items-center gap-1 px-2 py-1 rounded transition-colors max-w-[16rem] ${
+        className={`flex items-center gap-1 px-2 py-1 max-sm:h-8 max-sm:max-w-full rounded transition-colors max-w-[16rem] ${
           currentOutsideFilter
-            ? 'bg-amber-900/60 hover:bg-amber-900 text-amber-200 border border-amber-600'
+            ? 'atlas-notice-alert border hover:brightness-110'
             : 'bg-gray-700 hover:bg-gray-600 text-gray-200'
         }`}
         title={buttonTitle}
@@ -125,7 +142,8 @@ const ModelSelector = () => {
       {dropdownOpen && (
         <>
           <div className="fixed inset-0 z-40" onClick={() => { setDropdownOpen(false); setExpandedModelInfo(null) }} />
-          <div className="absolute bottom-full left-0 mb-1 w-72 max-w-[calc(100vw-2rem)] bg-gray-800 border border-gray-600 rounded-lg shadow-lg z-50 max-h-[28rem] overflow-y-auto">
+          <div className="composer-toolbar-popover absolute bottom-full left-0 mb-1 w-72 max-w-[calc(100vw-2rem)] bg-gray-800 border border-gray-600 rounded-lg shadow-lg z-50 max-h-[28rem] overflow-y-auto">
+            {gatewaysFirst && gatewaySections}
             {listedModels.length === 0 && llmGateways.length === 0 ? (
               <div className="px-4 py-2 text-gray-400 text-sm">No models available</div>
             ) : visibleListedModels.length === 0 && visibleGateways.length === 0 ? (
@@ -199,11 +217,11 @@ const ModelSelector = () => {
                           <p className="text-gray-400">{model.description}</p>
                         )}
                         <div className="flex flex-wrap gap-1.5">
-                          <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium ${model.supports_vision ? 'bg-green-900/50 text-green-400 border border-green-800' : 'bg-gray-800 text-gray-500 border border-gray-700'}`}>
+                          <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium ${model.supports_vision ? 'atlas-notice-success border' : 'bg-gray-800 text-gray-500 border border-gray-700'}`}>
                             <Eye className="w-3 h-3" />
                             Vision {model.supports_vision ? '' : '(no)'}
                           </span>
-                          <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium ${model.supports_tools !== false ? 'bg-blue-900/50 text-blue-400 border border-blue-800' : 'bg-gray-800 text-gray-500 border border-gray-700'}`}>
+                          <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium ${model.supports_tools !== false ? 'atlas-notice-info border' : 'bg-gray-800 text-gray-500 border border-gray-700'}`}>
                             <Wrench className="w-3 h-3" />
                             Tools {model.supports_tools !== false ? '' : '(no)'}
                           </span>
@@ -220,18 +238,7 @@ const ModelSelector = () => {
                 )
               })
             )}
-            {visibleGateways.map(gateway => (
-              <GatewayModelPicker
-                key={gateway.name}
-                gateway={gateway}
-                currentModel={currentModel}
-                onSelect={handleModelSelect}
-                user={user}
-                isModelVisible={isGatewayModelVisible}
-                showCompliance={complianceEnabled}
-                complianceLevels={complianceLevels}
-              />
-            ))}
+            {!gatewaysFirst && gatewaySections}
           </div>
         </>
       )}
