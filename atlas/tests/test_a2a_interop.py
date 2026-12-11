@@ -55,7 +55,7 @@ async def test_sdk_client_round_trip(tmp_path):
                                  headers={"Authorization": f"Bearer {TOKEN_A}"}) as http:
         card = await A2ACardResolver(http, "https://atlas.test").get_agent_card()
         assert card.supported_interfaces[0].protocol_version == "1.0"
-        assert not card.capabilities.streaming
+        assert card.capabilities.streaming
         client = await create_client(
             card, client_config=ClientConfig(httpx_client=http, streaming=False))
         request = SendMessageRequest(message=Message(
@@ -73,3 +73,24 @@ async def test_sdk_client_round_trip(tmp_path):
         assert task.artifacts[0].parts[0].text == "reply run-1"
         fetched = await client.get_task(GetTaskRequest(id=task.id))
         assert fetched.id == task.id
+
+
+async def test_sdk_client_streams_a_message(tmp_path):
+    from a2a.client import ClientConfig
+    from a2a.client.client_factory import create_client
+    from a2a.types import Message, Part, Role, SendMessageRequest
+
+    runs = FakeRuns()
+    transport = httpx.ASGITransport(app=_app(tmp_path, runs))
+    async with httpx.AsyncClient(transport=transport, base_url="https://atlas.test",
+                                 headers={"Authorization": f"Bearer {TOKEN_A}"}) as http:
+        card = await A2ACardResolver(http, "https://atlas.test").get_agent_card()
+        client = await create_client(
+            card, client_config=ClientConfig(httpx_client=http, streaming=True))
+        request = SendMessageRequest(message=Message(
+            role=Role.ROLE_USER, message_id="interop-stream", parts=[Part(text="hello")]))
+        events = [event async for event in client.send_message(request)]
+    assert events, "the SDK client received no stream events"
+    text = "".join(str(e) for e in events)
+    assert "reply run-1" in text
+    assert "TASK_STATE_COMPLETED" in text

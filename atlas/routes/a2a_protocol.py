@@ -49,6 +49,55 @@ def version_supported(value: Optional[str]) -> bool:
     )
 
 
+def _timestamp(value: Any) -> str:
+    return datetime.fromtimestamp(value, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def task_state(run: Mapping[str, Any]) -> str:
+    state = _STATE.get(run["status"])
+    if state is None:
+        raise ValueError("Unsupported run state")
+    return state
+
+
+def project_status(
+    run: Mapping[str, Any], *, context_id: str, include_result: bool = True,
+) -> dict[str, Any]:
+    """The A2A TaskStatus of a previously authorized run."""
+    run_id = run["run_id"]
+    state = task_state(run)
+    status: dict[str, Any] = {"state": state}
+    if run.get("updated_at") is not None:
+        status["timestamp"] = _timestamp(run["updated_at"])
+    note = _STATUS_NOTES.get(state) if include_result else None
+    if note:
+        # Generic, fixed text: clients that read only status.message (no
+        # artifact yet) learn what to do next; no run internals are exposed.
+        status["message"] = {
+            "messageId": str(uuid5(NAMESPACE_URL, f"atlas:run:{run_id}:status:{state}")),
+            "role": "ROLE_AGENT", "contextId": context_id, "taskId": run_id,
+            "parts": [{"text": note}],
+        }
+    return status
+
+
+def project_artifact(run: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """The final-reply artifact of a completed run, else None."""
+    truncated = _RESULT_READY.get(run.get("result_status"))
+    result = run.get("result")
+    if (task_state(run) != "TASK_STATE_COMPLETED" or truncated is None
+            or not isinstance(result, str) or not result):
+        return None
+    artifact: dict[str, Any] = {
+        "artifactId": str(uuid5(NAMESPACE_URL, f"atlas:run:{run['run_id']}:reply")),
+        "name": "Final reply",
+        "parts": [{"text": result}],
+    }
+    if truncated:
+        artifact["metadata"] = {"truncated": True}
+    return artifact
+
+
 def project_task(
     run: Mapping[str, Any],
     *,
@@ -66,40 +115,12 @@ def project_task(
         raise ValueError("Missing run identity")
     if not isinstance(context, str) or not context:
         raise ValueError("Missing context identity")
-    state = _STATE.get(run["status"])
-    if state is None:
-        raise ValueError("Unsupported run state")
-    status: dict[str, Any] = {"state": state}
-    if run.get("updated_at") is not None:
-        status["timestamp"] = datetime.fromtimestamp(
-            run["updated_at"], tz=timezone.utc
-        ).isoformat().replace("+00:00", "Z")
-    note = _STATUS_NOTES.get(state) if include_result else None
-    if note:
-        # Generic, fixed text: clients that read only status.message (no
-        # artifact yet) learn what to do next; no run internals are exposed.
-        status["message"] = {
-            "messageId": str(uuid5(NAMESPACE_URL, f"atlas:run:{run_id}:status:{state}")),
-            "role": "ROLE_AGENT", "contextId": context, "taskId": run_id,
-            "parts": [{"text": note}],
-        }
-    task: dict[str, Any] = {"id": run_id, "contextId": context, "status": status}
-    result = run.get("result")
-    truncated = _RESULT_READY.get(run.get("result_status"))
-    if (
-        include_result
-        and state == "TASK_STATE_COMPLETED"
-        and truncated is not None
-        and isinstance(result, str)
-        and result
-    ):
-        artifact: dict[str, Any] = {
-            "artifactId": str(uuid5(NAMESPACE_URL, f"atlas:run:{run_id}:reply")),
-            "name": "Final reply",
-            "parts": [{"text": result}],
-        }
-        if truncated:
-            artifact["metadata"] = {"truncated": True}
+    task: dict[str, Any] = {
+        "id": run_id, "contextId": context,
+        "status": project_status(run, context_id=context, include_result=include_result),
+    }
+    artifact = project_artifact(run) if include_result else None
+    if artifact is not None:
         task["artifacts"] = [artifact]
     return task
 

@@ -1095,6 +1095,13 @@ class AppSettings(BaseSettings):
         description="How long a blocking SendMessage waits for the run to settle.",
         validation_alias=AliasChoices("A2A_BLOCKING_TIMEOUT_SECONDS"),
     )
+    a2a_stream_max_seconds: int = Field(
+        600,
+        ge=1,
+        le=3600,
+        description="How long one A2A SSE stream stays open; the run is not cancelled when it ends.",
+        validation_alias=AliasChoices("A2A_STREAM_MAX_SECONDS"),
+    )
     tool_approval_timeout_seconds: int = Field(
         300,
         ge=0,

@@ -12,8 +12,7 @@ tenant -- can choose identity or scope. A peer reaches only tasks it created
 here (or ids the operator granted it explicitly, status-only).
 
 Implemented: SendMessage (new task, or follow-up through ``contextId``),
-GetTask, CancelTask. Not implemented, and not advertised: streaming,
-push notifications, ListTasks, extended card, non-text parts.
+GetTask, CancelTask, SendStreamingMessage and SubscribeToTask (SSE).
 """
 from __future__ import annotations
 
@@ -27,13 +26,13 @@ import re
 import tempfile
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from atlas.core.agent_runs_paths import A2A_CARD_PATH, A2A_RPC_PATH
 from atlas.routes.a2a_protocol import (
@@ -42,6 +41,8 @@ from atlas.routes.a2a_protocol import (
     TERMINAL_RUN_STATES,
     ContentTypeError,
     parse_message,
+    project_artifact,
+    project_status,
     project_task,
     version_supported,
 )
@@ -60,8 +61,6 @@ UNSUPPORTED_OPERATION, CONTENT_TYPE_NOT_SUPPORTED, VERSION_NOT_SUPPORTED = -3200
 RUN_REFUSED = -32050
 
 _UNSUPPORTED = {
-    "SendStreamingMessage": UNSUPPORTED_OPERATION,
-    "SubscribeToTask": UNSUPPORTED_OPERATION,
     "ListTasks": UNSUPPORTED_OPERATION,
     "GetExtendedAgentCard": UNSUPPORTED_OPERATION,
     "CreateTaskPushNotificationConfig": PUSH_NOT_SUPPORTED,
@@ -272,7 +271,7 @@ def agent_card(endpoint: str, version: str, *, allow_http: bool = False,
             "url": endpoint, "protocolBinding": "JSONRPC",
             "protocolVersion": PROTOCOL_VERSION,
         }],
-        "capabilities": {"streaming": False, "pushNotifications": False,
+        "capabilities": {"streaming": True, "pushNotifications": False,
                          "extendedAgentCard": False},
         "defaultInputModes": ["text/plain"],
         "defaultOutputModes": ["text/plain"],
@@ -321,6 +320,8 @@ class Backend:
     store: A2AStore
     blocking_timeout: float = 60.0
     poll_interval: float = 0.5
+    stream_timeout: float = 600.0
+    keepalive_interval: float = 15.0
 
 
 def _refusal(exc: Exception) -> RpcError:
@@ -393,7 +394,19 @@ async def _wait_settled(backend: Backend, run: Mapping[str, Any]) -> Mapping[str
     return run
 
 
-async def _send_message(params: Any, peer: Peer, backend: Backend) -> dict:
+@dataclass
+class _Admitted:
+    """A message the store and the agent-runs layer accepted (or replayed)."""
+
+    run_id: str
+    alias: str
+    include: bool = True
+    return_immediately: bool = False
+    replay: bool = False
+    snapshot: Optional[Mapping[str, Any]] = None  # the launch handle of a new run
+
+
+async def _admit(params: Any, peer: Peer, backend: Backend) -> _Admitted:
     if not isinstance(params, dict) or set(params) - {"message", "configuration", "metadata"}:
         raise RpcError(INVALID_PARAMS, "Invalid params")
     config = params.get("configuration") or {}
@@ -424,7 +437,7 @@ async def _send_message(params: Any, peer: Peer, backend: Backend) -> dict:
         replay = store.message(peer, msg["message_id"])
         if replay is not None:
             run, alias, include = await _authorized_run(peer, backend, replay)
-            return {"task": _project(run, alias, include)}
+            return _Admitted(run["run_id"], alias, include, return_immediately, replay=True)
         if msg["task_id"] is not None:
             run, alias, _ = await _authorized_run(peer, backend, msg["task_id"])
             if alias is None:
@@ -461,10 +474,115 @@ async def _send_message(params: Any, peer: Peer, backend: Backend) -> dict:
                      conversation_id=str(handle.get("conversation_id") or ""),
                      message_id=msg["message_id"])
         logger.info("A2A peer %s started task %s", peer.name, run_id)
-    run = await _read_run(backend, run_id)
-    if not return_immediately:
+    return _Admitted(run_id, alias, True, return_immediately, snapshot=handle)
+
+
+async def _send_message(params: Any, peer: Peer, backend: Backend) -> dict:
+    admitted = await _admit(params, peer, backend)
+    run = await _read_run(backend, admitted.run_id)
+    if not admitted.replay and not admitted.return_immediately:
         run = await _wait_settled(backend, run)
-    return {"task": _project(run, alias, True)}
+    return {"task": _project(run, admitted.alias, admitted.include)}
+
+
+# ---------------------------------------------------------------------------
+# Streaming (SSE)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class StreamReply:
+    """A validated streaming request: the HTTP layer turns events into SSE frames."""
+
+    request_id: Any
+    events: AsyncIterator[Optional[dict]]
+    keepalive: bool = True
+
+
+def _context_for(run: Mapping[str, Any], alias: Optional[str]) -> str:
+    return alias if alias is not None else str(run.get("conversation_id") or "")
+
+
+async def _follow_run(backend: Backend, run: Mapping[str, Any], alias: Optional[str],
+                      include: bool) -> AsyncIterator[Optional[dict]]:
+    """Task snapshot, then updates until the run settles or the stream time limit passes.
+
+    ATLAS exposes a run's reply only when it completes, so there are no partial
+    artifact chunks: the final reply arrives as one ``lastChunk`` artifact update
+    just before the closing status update. ``None`` is a keepalive tick.
+    """
+    yield {"task": _project(run, alias, include)}
+    seen = run.get("status")
+    context = _context_for(run, alias)
+    started = last_event = time.monotonic()
+    while run.get("status") not in SETTLED_RUN_STATES:
+        now = time.monotonic()
+        if now - started >= backend.stream_timeout:
+            return
+        await asyncio.sleep(backend.poll_interval)
+        run = await _read_run(backend, run["run_id"])
+        if run.get("status") != seen:
+            seen = run.get("status")
+            last_event = time.monotonic()
+            try:
+                if run.get("status") in SETTLED_RUN_STATES and include:
+                    artifact = project_artifact({k: run.get(k) for k in (
+                        "run_id", "status", "result", "result_status")})
+                    if artifact is not None:
+                        yield {"artifactUpdate": {
+                            "taskId": run["run_id"], "contextId": context,
+                            "artifact": artifact, "lastChunk": True}}
+                yield {"statusUpdate": {
+                    "taskId": run["run_id"], "contextId": context,
+                    "status": project_status(run, context_id=context, include_result=include)}}
+            except (KeyError, ValueError, TypeError, OverflowError, OSError) as exc:
+                raise RpcError(INTERNAL, "Internal error") from exc
+        elif time.monotonic() - last_event >= backend.keepalive_interval:
+            last_event = time.monotonic()
+            yield None
+
+
+async def _send_streaming(params: Any, peer: Peer, backend: Backend):
+    admitted = await _admit(params, peer, backend)
+    if admitted.snapshot is not None:
+        run: Mapping[str, Any] = {"run_id": admitted.run_id, "conversation_id": "",
+                                  **admitted.snapshot}
+        run = {**run, "status": admitted.snapshot.get("status") or "queued"}
+    else:
+        run = await _read_run(backend, admitted.run_id)
+    return _follow_run(backend, run, admitted.alias, admitted.include)
+
+
+async def _subscribe(params: Any, peer: Peer, backend: Backend):
+    if not isinstance(params, dict) or set(params) - {"id"}:
+        raise RpcError(INVALID_PARAMS, "Invalid params")
+    run, alias, include = await _authorized_run(peer, backend, params.get("id"))
+    if run.get("status") in SETTLED_RUN_STATES:
+        raise RpcError(UNSUPPORTED_OPERATION, "Task is not running; use GetTask")
+    return _follow_run(backend, run, alias, include)
+
+
+_STREAMERS = {"SendStreamingMessage": _send_streaming, "SubscribeToTask": _subscribe}
+
+
+def sse_frame(payload: dict) -> bytes:
+    return b"data: " + json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n\n"
+
+
+async def sse_stream(reply: StreamReply) -> AsyncIterator[bytes]:
+    try:
+        async for event in reply.events:
+            if event is None:
+                yield b": keepalive\n\n"
+            else:
+                yield sse_frame({"jsonrpc": "2.0", "id": reply.request_id, "result": event})
+    except RpcError as exc:
+        yield sse_frame(rpc_error(reply.request_id, exc.code, exc.message, exc.data))
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("A2A stream failed")
+        yield sse_frame(rpc_error(reply.request_id, INTERNAL, "Internal error"))
 
 
 async def _cancel_task(params: Any, peer: Peer, backend: Backend) -> dict:
@@ -490,7 +608,7 @@ async def _cancel_task(params: Any, peer: Peer, backend: Backend) -> dict:
 _METHODS = {"GetTask": _get_task, "SendMessage": _send_message, "CancelTask": _cancel_task}
 
 
-async def dispatch(payload: Any, peer: Peer, backend: Backend) -> dict[str, Any]:
+async def dispatch(payload: Any, peer: Peer, backend: Backend) -> dict[str, Any] | StreamReply:
     """Handle one JSON-RPC request after transport authentication."""
     if not isinstance(payload, dict):
         return rpc_error(None, INVALID_REQUEST, "Invalid Request")
@@ -507,6 +625,15 @@ async def dispatch(payload: Any, peer: Peer, backend: Backend) -> dict[str, Any]
         params = {k: v for k, v in params.items() if k != "tenant"}
     if method in _UNSUPPORTED:
         return rpc_error(request_id, _UNSUPPORTED[method], f"{method} is not supported")
+    streamer = _STREAMERS.get(method)
+    if streamer is not None:
+        try:
+            return StreamReply(request_id, await streamer(params, peer, backend))
+        except RpcError as exc:
+            return rpc_error(request_id, exc.code, exc.message, exc.data)
+        except Exception:
+            logger.exception("A2A %s failed", method)
+            return rpc_error(request_id, INTERNAL, "Internal error")
     handler = _METHODS.get(method)
     if handler is None:
         return rpc_error(request_id, METHOD_NOT_FOUND, "Method not found")
@@ -569,6 +696,8 @@ def default_backend(factory: Any, settings: Any) -> Backend:
         cancel=cancel_api_run_addressed,
         store=get_store(getattr(settings, "a2a_state_file", None) or None),
         blocking_timeout=max(0.0, min(timeout, 600.0)),
+        stream_timeout=max(1.0, min(float(getattr(settings, "a2a_stream_max_seconds", 600) or 600),
+                                    3600.0)),
     )
 
 
@@ -630,4 +759,8 @@ async def a2a_rpc(
                                     "Only A2A protocol version 1.0 is supported",
                                     {"supported": [PROTOCOL_VERSION]}))
     reply = await dispatch(payload, peer, build_backend(factory, settings))
+    if isinstance(reply, StreamReply):
+        return StreamingResponse(
+            sse_stream(reply), media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
     return JSONResponse(reply, media_type="application/a2a+json")

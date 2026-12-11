@@ -114,6 +114,7 @@ def client_for(tmp_path, runs):
     stores = []
 
     def make(**overrides):
+        backend_kw = overrides.pop("_backend", {})
         settings = _settings(tmp_path, **overrides)
         factory = SimpleNamespace(get_config_manager=lambda: SimpleNamespace(app_settings=settings))
         store = A2AStore(path=settings.a2a_state_file)
@@ -124,7 +125,7 @@ def client_for(tmp_path, runs):
         app.dependency_overrides[get_backend_builder] = lambda: (
             lambda f, s: Backend(get_run=runs.get_run, launch=runs.launch,
                                  follow_up=runs.follow_up, cancel=runs.cancel, store=store,
-                                 blocking_timeout=2, poll_interval=0))
+                                 blocking_timeout=2, poll_interval=0, **backend_kw))
         return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t")
 
     return make
@@ -168,7 +169,7 @@ async def test_card_advertises_only_what_is_built(client_for):
     assert card["supportedInterfaces"] == [{
         "url": "https://atlas.example.invalid/a2a", "protocolBinding": "JSONRPC",
         "protocolVersion": "1.0"}]
-    assert card["capabilities"] == {"streaming": False, "pushNotifications": False,
+    assert card["capabilities"] == {"streaming": True, "pushNotifications": False,
                                     "extendedAgentCard": False}
     assert card["defaultInputModes"] == card["defaultOutputModes"] == ["text/plain"]
     assert card["securityRequirements"] == [{"schemes": {"peerBearer": {"list": []}}}]
@@ -393,7 +394,7 @@ async def test_cancel(client_for, runs):
 
 
 @pytest.mark.parametrize("method,code", [
-    ("SendStreamingMessage", -32004), ("SubscribeToTask", -32004), ("ListTasks", -32004),
+    ("ListTasks", -32004),
     ("GetExtendedAgentCard", -32004), ("CreateTaskPushNotificationConfig", -32003),
     ("message/send", -32601), ("Nope", -32601),
 ])
