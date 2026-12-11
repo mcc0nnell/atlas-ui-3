@@ -13,15 +13,21 @@ and tool access.
 | Agent Card at `GET /.well-known/agent-card.json` | Implemented (public, no secrets) |
 | `SendMessage` (new task; blocking by default, `returnImmediately` honoured) | Implemented |
 | Follow-up: `SendMessage` with a previous `contextId` | Implemented (calls the agent-runs follow-up) |
-| `GetTask` | Implemented |
+| `GetTask`, with `historyLength` | Implemented |
 | `CancelTask` | Implemented |
+| `ListTasks` (`contextId`, `status`, `statusTimestampAfter`, `pageSize` 1-100, `pageToken`, `historyLength`, `includeArtifacts`) | Implemented; the caller's own tasks only, newest first |
+| `SendStreamingMessage`, `SubscribeToTask` (SSE) | Implemented; see "Streaming" |
+| Push-notification configs (`Create`/`Get`/`List`/`DeleteTaskPushNotificationConfig`) | Implemented when `A2A_PUSH_ALLOWED_HOSTS` is set; otherwise -32003 and the card says `pushNotifications: false` |
+| Task `history` | The peer's own message (as the peer sent it) and ATLAS's final reply |
+| v0.3 method names (`message/send`, `message/stream`, `tasks/get`, ...) | Accepted as aliases of the 1.0 methods; **names only** (see "v0.3 aliases") |
+| Signed Agent Card | Implemented when `A2A_CARD_SIGNING_KEY_FILE` is set |
+| Per-peer rate limits | Implemented; see "Limits" |
 | `A2A-Version` header (or query parameter) | Required: `1.0`; anything else (including a missing header, which means 0.3) returns `VersionNotSupportedError` (-32009) |
-| Text parts (`text/plain`) | Implemented; other part types return -32005 |
+| Text parts | Implemented |
+| File and data parts | Text-like files (`raw`, `text/*`, JSON, XML, YAML) and `data` parts are inlined into the prompt as labelled text. Images, PDFs, other binaries and `url` parts return -32005; ATLAS never fetches a peer-supplied URL. See "File and data parts" |
 | Status message on unfinished or failed tasks | A fixed, generic `ROLE_AGENT` text in `status.message` (for clients that read only that field); run errors are never exposed |
 | Truncated results (`available_truncated`) | Returned as an artifact with `metadata.truncated: true` |
-| Streaming, `SubscribeToTask` | Not implemented; card says `streaming: false`; -32004 |
-| Push notifications | Not implemented; card says `pushNotifications: false`; -32003 |
-| `ListTasks`, extended card, gRPC, HTTP+JSON | Not implemented; -32004 |
+| Extended card, gRPC, HTTP+JSON | Not implemented; -32004 for the extended card |
 | Messages into a running task (`taskId`) | Refused (-32004). ATLAS continues a conversation with a new task, so send with the `contextId` instead |
 
 ## Configuration
@@ -33,6 +39,13 @@ and tool access.
 | `A2A_ALLOW_HTTP_URL` | Allows an `http://` URL, for a private Docker or loopback network only. |
 | `A2A_PEERS_FILE` | JSON file of peers (below). Reloaded when it changes. A missing or invalid file makes `/a2a` return 503. |
 | `A2A_STATE_FILE` | Where task grants and context aliases are saved (written with mode 600). If unset they are kept in process memory and lost on restart. |
+| `A2A_STREAM_MAX_SECONDS` | How long one SSE stream stays open (default 600, at most 3600). The run is not cancelled when a stream ends. |
+| `A2A_MAX_PART_BYTES` | Largest decoded file part, or serialized data part, per part (default 65536; 1024-1048576). The whole prompt stays within 16000 characters. |
+| `A2A_PUSH_ALLOWED_HOSTS` | Comma-separated hostnames (exact match) that push callbacks may target. Unset turns push off. |
+| `A2A_RATE_LIMIT_PER_MINUTE` | Requests per peer per minute (default 120; 0 = unlimited). |
+| `A2A_LAUNCH_LIMIT_PER_MINUTE` | `SendMessage` and `SendStreamingMessage` calls per peer per minute (default 20; 0 = unlimited). |
+| `A2A_MAX_STREAMS_PER_PEER` | Open SSE streams per peer (default 4; 0 = unlimited). |
+| `A2A_CARD_SIGNING_KEY_FILE` | Ed25519 PEM private key that signs the Agent Card. Unsigned when unset. |
 | `A2A_BLOCKING_TIMEOUT_SECONDS` | How long a blocking `SendMessage` waits for the run to finish or pause (default 60, at most 600). After that, the task is returned in its current state. |
 
 Peers file:
@@ -45,7 +58,9 @@ Peers file:
    "workspace": "A2A",
    "model": "yeti-qwen4",
    "compliance_level": null,
-   "allow_approval_pause": false},
+   "allow_approval_pause": false,
+   "rate_limit_per_minute": 60,
+   "max_streams": 2},
   {"name": "observer", "token_sha256": "<...>", "task_ids": ["<run id>"]}
 ]}
 ```
@@ -66,16 +81,119 @@ Peers file:
 Set `A2A_BLOCKING_TIMEOUT_SECONDS` a little below the peer's HTTP timeout, so a
 blocking `SendMessage` returns before the peer gives up. For example, use 280 for a peer that waits 300 seconds.
 
+## Streaming
+
+`SendStreamingMessage` and `SubscribeToTask` answer with `text/event-stream`.
+Each event is a JSON-RPC response whose `result` is a `StreamResponse`: first a
+`task` snapshot, then a `statusUpdate` for each state change. A completed task
+sends one `artifactUpdate` (`lastChunk: true`) with the final reply just before
+its closing `statusUpdate`. The stream ends when the task finishes or pauses for
+input, or after `A2A_STREAM_MAX_SECONDS` (then use `SubscribeToTask` or
+`GetTask`). ATLAS exposes a run's reply only when the run completes, so there
+are no partial-reply chunks. Errors found before the stream starts (bad
+params, unknown task, wrong peer) are ordinary JSON-RPC errors, not SSE.
+`SubscribeToTask` on a finished task returns -32004. Idle streams send `:`
+keepalive comments.
+
+## File and data parts
+
+A part carries exactly one of `text`, `raw` (base64), `url` or `data`.
+`raw` parts with a text-like `mediaType` (`text/*`, `application/json`,
+`application/xml`, `application/yaml`, `+json`, `+xml`) must decode to UTF-8;
+they are inlined as `[Attached file "name" (type)] ... [End of attached file]`
+after the filename is reduced to `A-Za-z0-9._ -`. `data` parts are inlined as
+indented JSON. Limits: `A2A_MAX_PART_BYTES` per part, 64 parts, 16000
+characters for the whole prompt, 256 KiB per request. Task history keeps only a
+placeholder for attachments (name, type, size), not their content.
+The inlined text is peer-supplied content like any other message text.
+
+## Task history
+
+`GetTask`, `SendMessage` (`configuration.historyLength`) and `ListTasks` return
+the last N messages when `historyLength` > 0: the peer's own message (kept in
+`A2A_STATE_FILE`, mode 600, up to 16000 characters per task) and ATLAS's final
+reply. Tasks created before this feature have only the reply. ATLAS keeps no
+other transcript for A2A, and observer grants never get history.
+
+## Push notifications
+
+Disabled unless `A2A_PUSH_ALLOWED_HOSTS` lists hostnames. A peer registers a
+callback with `CreateTaskPushNotificationConfig` (or
+`configuration.taskPushNotificationConfig` on a send) for tasks it created; up
+to 5 per task. ATLAS then POSTs each later status change (and the final
+artifact) to it as a `StreamResponse`, with `X-A2A-Notification-Token` and an
+`Authorization` header when the peer supplied them.
+
+SSRF controls:
+
+- The callback host must equal an allowlisted name (no wildcards or suffixes);
+  scheme `http` or `https`; no userinfo or fragment; length limit.
+- The name is resolved when the config is created **and before every
+  delivery**. Any address that is link-local (including the cloud metadata
+  address 169.254.169.254), multicast, unspecified or reserved is refused,
+  including IPv4-mapped and 6to4 forms. Private and loopback addresses are
+  allowed because the operator allowlisted the name.
+- Redirects are not followed, the environment's proxy variables are ignored,
+  timeout 5 s, 3 attempts, the response body is never read.
+- Tokens and credentials are stored in `A2A_STATE_FILE` (mode 600) and are never
+  returned by Get/List or written to logs; neither is the URL.
+
+Limits of this design: delivery runs in the ATLAS process, so pending
+notifications are lost on restart (configs persist, the watcher does not
+resume until the task is touched again); the resolved address is checked
+immediately before the request but is not pinned to the connection, so an
+allowlisted name whose DNS an attacker controls could still change in between.
+Allowlist only names whose DNS you control.
+
+## Limits
+
+Per peer, in process (each ATLAS replica counts separately): a request budget
+(`A2A_RATE_LIMIT_PER_MINUTE`), a tighter budget for launches
+(`A2A_LAUNCH_LIMIT_PER_MINUTE`) and a cap on open streams. Over a limit the
+answer is HTTP 429 with `Retry-After` and JSON-RPC error -32051 (`data.retryAfterSeconds`).
+Requests with a missing or wrong token never spend a peer's budget. Peers can
+override the request and stream limits in the peers file. The global ATLAS rate
+limiter still applies.
+
+## v0.3 aliases
+
+`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`,
+`tasks/resubscribe`, `tasks/pushNotificationConfig/{set,get,list,delete}` and
+`agent/getAuthenticatedExtendedCard` run the matching 1.0 method. Only the
+**names** are mapped: requests and replies are 1.0-shaped, and
+`A2A-Version: 1.0` is still required. A real 0.3 client (which sends no
+version header and expects `kind` fields, lower-case states and a flat `Task`
+result) is still refused with -32009.
+
+## Agent Card: legacy auth field and signature
+
+The card carries `securitySchemes` and `securityRequirements`, plus the pre-1.0
+`security` field with the same requirement, because older clients (for example
+Hermes' `a2a_discover`) read only that field to decide whether auth is required.
+
+With `A2A_CARD_SIGNING_KEY_FILE` the card has a `signatures` entry: a JWS
+(`alg` EdDSA, `kid` = the key's RFC 7638 thumbprint) over the RFC 8785 canonical
+card without `signatures`. There is no JWKS endpoint and no `jku`, so signing
+adds no public exposure; give peers the public key out of band and have them pin
+it. Create a key and print its public JWK:
+
+```bash
+python -m atlas.routes.a2a_signing generate /run/secrets/a2a-card-key.pem
+```
+
+For Hermes, put the printed `{"keys": [...]}` in `A2A_TRUSTED_SIGNERS`.
+Rotating the key means replacing the file; the card is re-signed on the next
+request. A signing key that cannot be read makes the card return 503, not an
+unsigned card.
+
 ## Known gaps (follow-ups)
 
-- A2A 0.3 compatibility (`message/send`, `tasks/get` and so on, or a missing `A2A-Version`)
-- Streaming (`SendStreamingMessage`, `SubscribeToTask` over SSE)
-- Push notifications
-- `ListTasks`
-- Task `history` (`historyLength` is accepted, but no history is returned)
-- File and data parts
-- Per-peer rate limits (the global ATLAS rate limiter still applies)
-- A signed or extended Agent Card
+- True A2A 0.3 wire compatibility (`kind` fields, lower-case task states, flat results, the 0.3 card shape, no `A2A-Version` header)
+- Partial-reply streaming (needs run-level token events from the agent-runs layer)
+- Extended Agent Card (`GetExtendedAgentCard`), gRPC and HTTP+JSON bindings
+- Image, PDF and other binary parts; `url` parts
+- Push delivery that survives restarts, and pinning the resolved address to the connection
+- A shared (multi-replica) rate-limit store
 
 ## Security
 
@@ -93,7 +211,7 @@ blocking `SendMessage` returns before the peer gives up. For example, use 280 fo
 ## Testing
 
 ```bash
-pytest atlas/tests/test_a2a_routes.py atlas/tests/test_a2a_protocol.py
+pytest atlas/tests/test_a2a_*.py
 uv sync --dev --group a2a-interop   # dev-only: official a2a-sdk client
 pytest atlas/tests/test_a2a_interop.py
 ```
