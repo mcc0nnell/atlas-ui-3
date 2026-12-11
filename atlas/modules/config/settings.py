@@ -1135,6 +1135,14 @@ class AppSettings(BaseSettings):
         description="Open A2A SSE streams per peer (0 = unlimited); peers can override it.",
         validation_alias=AliasChoices("A2A_MAX_STREAMS_PER_PEER"),
     )
+    a2a_card_signing_key_file: Optional[str] = Field(
+        default=None,
+        description=(
+            "Ed25519 PEM private key used to sign the A2A Agent Card (JWS, RFC 8785 "
+            "canonical form). The card is unsigned when unset. See docs/admin/a2a.md."
+        ),
+        validation_alias=AliasChoices("A2A_CARD_SIGNING_KEY_FILE"),
+    )
     tool_approval_timeout_seconds: int = Field(
         300,
         ge=0,

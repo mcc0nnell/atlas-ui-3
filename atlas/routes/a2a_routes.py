@@ -37,6 +37,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from atlas.core.agent_runs_paths import A2A_CARD_PATH, A2A_RPC_PATH
+from atlas.routes import a2a_signing
 from atlas.routes.a2a_limits import RateLimiter
 from atlas.routes.a2a_protocol import (
     ACCEPTED_INPUT_MODES,
@@ -1105,6 +1106,13 @@ async def get_agent_card(factory: Any = Depends(get_factory)):
     except ValueError:
         logger.error("A2A is enabled but A2A_PUBLIC_URL is missing or not allowed")
         return _json(503, {"detail": "A2A is not configured"})
+    key_file = getattr(settings, "a2a_card_signing_key_file", None)
+    if key_file:
+        try:
+            card = a2a_signing.load_signer(key_file).sign(card)
+        except (OSError, ValueError, TypeError):
+            logger.error("A2A card signing is configured but the key is not usable")
+            return _json(503, {"detail": "A2A is not configured"})
     return JSONResponse(card, media_type="application/a2a+json")
 
 
