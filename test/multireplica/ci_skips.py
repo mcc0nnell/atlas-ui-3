@@ -42,7 +42,8 @@ def main(argv: list[str]) -> int:
     if len(argv) != 2:
         print("usage: python test/multireplica/ci_skips.py <pytest-log>", file=sys.stderr)
         return 2
-    log = open(argv[1], encoding="utf-8", errors="replace").read()
+    with open(argv[1], encoding="utf-8", errors="replace") as handle:
+        log = handle.read()
     bad = unexpected_skips(log)
     if bad:
         print("unexpected multi-replica skips (these checks did not run):", file=sys.stderr)

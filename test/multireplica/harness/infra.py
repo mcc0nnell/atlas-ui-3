@@ -42,8 +42,9 @@ REDIS_CLIENT_PAUSE_ENV = "ATLAS_TEST_REDIS_CLIENT_PAUSE"
 # blocks, waits this long. Long enough for the outage checks (Redis command
 # timeouts are a few seconds; the visibility waits are up to a minute).
 CLIENT_PAUSE_MS = 90_000
-# When the current CLIENT PAUSE expires (monotonic). 0 when Redis is not paused.
-_client_pause_until = 0.0
+# When the current CLIENT PAUSE expires (monotonic seconds). 0 when Redis is
+# not paused. A one-element list so every thaw updates the same clock.
+_client_pause_until = [0.0]
 
 
 class InfraUnavailable(RuntimeError):
@@ -286,7 +287,6 @@ def _redis_admin(url: str, socket_timeout: float = 10):
 
 
 def _redis_client_pause(url: str) -> None:
-    global _client_pause_until
     client = _redis_admin(url)
     try:
         client.execute_command("CLIENT", "PAUSE", CLIENT_PAUSE_MS, "ALL")
@@ -294,7 +294,7 @@ def _redis_client_pause(url: str) -> None:
         raise InfraUnavailable(f"CLIENT PAUSE failed: {exc}") from exc
     finally:
         client.close()
-    _client_pause_until = time.monotonic() + CLIENT_PAUSE_MS / 1000.0
+    _client_pause_until[0] = time.monotonic() + CLIENT_PAUSE_MS / 1000.0
 
 
 def _pause_timeout(exc: BaseException) -> bool:
@@ -310,23 +310,22 @@ def _redis_client_unpause(url: str) -> None:
     Try it with a short timeout (it returns immediately on a server that
     still accepts it). Otherwise wait until the pause expires and PING works.
     """
-    global _client_pause_until
     client = _redis_admin(url, socket_timeout=2)
     try:
         client.execute_command("CLIENT", "UNPAUSE")
-        _client_pause_until = 0.0
+        _client_pause_until[0] = 0.0
         return
     except Exception as exc:
         text = str(exc).lower()
         if "not paused" in text or "no pause" in text:
-            _client_pause_until = 0.0
+            _client_pause_until[0] = 0.0
             return
         if not _pause_timeout(exc):
             raise InfraUnavailable(f"CLIENT UNPAUSE failed: {exc}") from exc
     finally:
         client.close()
 
-    remaining = _client_pause_until - time.monotonic()
+    remaining = _client_pause_until[0] - time.monotonic()
     if remaining > 0:
         time.sleep(remaining + 0.5)
     deadline = time.monotonic() + 15
@@ -335,7 +334,7 @@ def _redis_client_unpause(url: str) -> None:
         probe = _redis_admin(url, socket_timeout=2)
         try:
             probe.ping()
-            _client_pause_until = 0.0
+            _client_pause_until[0] = 0.0
             return
         except Exception as exc:
             last = exc
