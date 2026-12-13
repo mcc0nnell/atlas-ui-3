@@ -2,13 +2,18 @@
 # Multi-replica harness (issue #1128): two real Atlas API processes sharing one
 # Redis and one Postgres, driven by pytest.
 #
-# Not part of test/atlas_tests.sh or CI. Run it before opening a PR that touches
-# run coordination (see AGENTS.md "Horizontal Scaling") and include the summary
-# in the PR's validation output.
+# Not part of test/atlas_tests.sh. CI runs this script from
+# .github/workflows/multireplica.yml (issue #1296) on pull requests that touch
+# atlas/ or test/multireplica/, and nightly. Run it before opening a PR that
+# touches run coordination (see AGENTS.md "Horizontal Scaling").
 #
 # Needs podman (Redis and Postgres are started as throwaway containers), or
 # ATLAS_TEST_REDIS_URL / ATLAS_TEST_POSTGRES_URL pointing at servers you run.
+# ATLAS_TEST_REDIS_CLIENT_PAUSE=1 freezes a supplied Redis with CLIENT PAUSE
+# (every client on that instance; disposable servers only). Without it, Redis
+# outage tests skip. PostgreSQL outage tests still need a harness container.
 # ATLAS_MULTIREPLICA_KEEP=1 keeps the work dir (replica logs) afterwards.
+# ATLAS_MULTIREPLICA_DIR=<path> chooses that directory (CI uploads it).
 # ATLAS_MULTIREPLICA_MANIFEST=<file> records every process group and container
 # the run starts (one JSON line each), so a caller can check they are all gone.
 #

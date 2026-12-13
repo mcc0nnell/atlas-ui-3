@@ -9,19 +9,18 @@ from __future__ import annotations
 
 import os
 import shutil
-import tempfile
-from pathlib import Path
 
 import pytest
 from harness.cluster import Cluster
 from harness.infra import InfraUnavailable, start_shared_infra
 from harness.replica import MockLLM
+from harness.workdir import prepare_harness_dir
 
 
 @pytest.fixture(scope="session")
 def harness_dir():
     keep = os.environ.get("ATLAS_MULTIREPLICA_KEEP")
-    path = Path(tempfile.mkdtemp(prefix="atlas-multireplica-"))
+    path = prepare_harness_dir()
     print(f"\n[multireplica] work dir: {path}")
     yield path
     if not keep:

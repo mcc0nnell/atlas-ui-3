@@ -1,6 +1,6 @@
 # Multi-Replica Staging on Kubernetes/OpenShift
 
-Last updated: 2026-12-09
+Last updated: 2026-12-13
 
 This guide deploys Atlas to a staging cluster as **three independent API
 replicas** sharing one Redis, one PostgreSQL and one S3 store, then checks
@@ -10,8 +10,10 @@ failure drills. It belongs to issue
 [#1129](https://github.com/sandialabs/atlas-ui-3/issues/1129).
 
 This is staging and deployment validation, not a per-PR gate. Changes to run
-coordination are tested per PR by the multi-process harness
-(`bash test/multireplica_tests.sh`, see AGENTS.md "Horizontal Scaling").
+coordination are tested by the multi-process harness
+(`bash test/multireplica_tests.sh`, see AGENTS.md "Horizontal Scaling"),
+including in CI on pull requests that touch `atlas/` or `test/multireplica/`
+and on the nightly run.
 
 ## What gets deployed
 

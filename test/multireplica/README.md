@@ -1,6 +1,6 @@
 # Multi-replica harness
 
-Last updated: 2026-11-04
+Last updated: 2026-12-13
 
 Pytest suite that runs **two independent Atlas API processes** (replicas A and
 B) against one shared Redis and one shared PostgreSQL, the way a horizontally
@@ -11,7 +11,7 @@ No load balancer, no Kubernetes, no docker compose. Built for issue #1128
 ## Running it
 
 ```bash
-bash test/multireplica_tests.sh                 # whole suite, ~2 minutes
+bash test/multireplica_tests.sh                 # whole suite, several minutes
 bash test/multireplica_tests.sh -k baseline     # extra args go to pytest
 ATLAS_MULTIREPLICA_KEEP=1 bash test/multireplica_tests.sh   # keep replica logs
 ```
@@ -24,6 +24,12 @@ Requirements:
 - Or point at servers you already run with `ATLAS_TEST_REDIS_URL` and
   `ATLAS_TEST_POSTGRES_URL` (an admin URL; the suite creates and drops its own
   database and uses a random Redis key prefix).
+- `ATLAS_TEST_REDIS_CLIENT_PAUSE=1` freezes that Redis for outage tests with
+  `CLIENT PAUSE ALL` (every client on the instance, so only a disposable
+  Redis). Without the flag those tests skip. PostgreSQL outages still need a
+  container this harness started.
+- `ATLAS_MULTIREPLICA_DIR` pins the work directory (replica logs). CI sets it
+  so a failed job can upload the logs.
 
 If neither podman nor the URLs are available the suite is skipped when you
 run pytest directly; through `test/multireplica_tests.sh` it refuses to start.
@@ -37,14 +43,17 @@ exactly `EXPECTED_GAPS` expected failures), that every process group and
 container the run recorded in its manifest (`ATLAS_MULTIREPLICA_MANIFEST`) is
 gone, and that `atlas/tests` does not collect the harness.
 
-It is **not** part of `test/atlas_tests.sh` or CI. AGENTS.md ("Horizontal
+It is **not** part of `test/atlas_tests.sh`. CI runs it from
+[`.github/workflows/multireplica.yml`](../../.github/workflows/multireplica.yml)
+on pull requests that touch `atlas/` or `test/multireplica/`, on pushes of
+those paths to `main` or `develop`, and nightly. AGENTS.md ("Horizontal
 Scaling") lists the code paths whose PRs must run it.
 
 ## What is in a run
 
 | Piece | Where | Notes |
 |-------|-------|-------|
-| Redis + Postgres | `harness/infra.py` | podman, one pair per session; `freeze_container` / `thaw_container` simulate an outage |
+| Redis + Postgres | `harness/infra.py` | podman, one pair per session; `freeze_redis` / `thaw_redis` simulate an outage (`podman pause`, or `CLIENT PAUSE ALL` when `ATLAS_TEST_REDIS_CLIENT_PAUSE=1`) |
 | Scripted model | `harness/mock_llm.py` | OpenAI-compatible; directives in the message drive tool calls |
 | Side-effect tool | `harness/side_effect_mcp.py`, `harness/side_effect_keys.py` | stdio MCP server; every execution is appended to a shared file so tests can count them across replicas. Writer and reader share one key-to-filename function; the reader skips torn or undecodable lines |
 | Replicas | `harness/replica.py` | `uvicorn atlas.main:app` per replica, own port, process group, log and `.env`; environment built from scratch, `ENVIRONMENT=development` (required by `DEBUG_MODE`) and `PYTHON_DOTENV_DISABLED=1` so litellm's import-time `load_dotenv()` cannot pull in a `.env` found above the venv |
@@ -98,9 +107,11 @@ answer. A message without directives is answered `ECHO: <message>`.
   pass on main. Per-replica `/admin/coordination`, a graceful stop (SIGTERM)
   reported as interrupted (`end_reason=replica_shutdown`) on the other
   replica without replaying a side effect, and Redis / PostgreSQL outages
-  (`podman pause` of the harness container) visible in `/api/health`,
-  `/admin/coordination` and `[COORD]` log lines, then recovered. The outage
-  tests skip when the suite uses supplied `ATLAS_TEST_*_URL` servers.
+  visible in `/api/health`, `/admin/coordination` and `[COORD]` log lines,
+  then recovered. Redis is frozen with `podman pause` or, on a disposable
+  supplied server, `CLIENT PAUSE ALL`. The PostgreSQL outage skips when the
+  suite did not start that container. The Redis outage skips unless a
+  container or `ATLAS_TEST_REDIS_CLIENT_PAUSE=1` is available.
   Expected behavior: `docs/admin/multi-replica-observability.md`.
 - `test_oidc_sessions_across_replicas.py`: OIDC login across **three**
   replicas of their own (OIDC-only, issue #1292), with the test acting as the
@@ -110,6 +121,8 @@ answer. A message without directives is answered `ECHO: <message>`.
   once with no refresh-token replay; logout on one replica ends the cookie
   and open sockets everywhere; unfinished sign-ins stop at a retry page; a
   Redis outage answers 503 (no IdP redirect, cookie kept) and recovers.
+  That outage uses the same freeze as the failure exercises (`podman pause`,
+  or `CLIENT PAUSE ALL` when `ATLAS_TEST_REDIS_CLIENT_PAUSE=1`).
   Also checks that no issued token or user email is readable in Redis.
 
 ## Writing a test
@@ -127,8 +140,25 @@ def test_something(cluster):
 Use a fresh user per test: runs count against a per-user cap
 (`RUN_CAP`, 5) and replicas are shared across the session.
 
-## Running in CI later
+## Running in CI
 
-Nothing here depends on the developer machine: GitHub's `ubuntu-latest`
-runners ship podman, so a workflow job (manual or path-filtered) can run
-`bash test/multireplica_tests.sh` as is.
+[`.github/workflows/multireplica.yml`](../../.github/workflows/multireplica.yml)
+runs `bash test/multireplica_tests.sh` on pull requests that touch `atlas/`
+or `test/multireplica/`, on pushes of those paths to `main` or `develop`, and
+nightly (06:17 UTC). The job has its own 30-minute budget. The suite step is
+capped at 20 minutes, separate from the backend unit suite's 15-minute step.
+
+Redis and PostgreSQL are GitHub Actions service containers
+(`redis:7-alpine`, `postgres:16-alpine`). The job sets
+`ATLAS_TEST_REDIS_URL`, `ATLAS_TEST_POSTGRES_URL`, and
+`ATLAS_TEST_REDIS_CLIENT_PAUSE=1`. Service containers cannot be paused from
+the outside, so Redis outages use `CLIENT PAUSE ALL`. The PostgreSQL outage
+test skips; `test/multireplica/ci_skips.py` fails the job if any other test
+skipped. Postgres is restarted once with `max_connections=200`, matching the
+podman harness.
+
+`ATLAS_MULTIREPLICA_KEEP=1` and `ATLAS_MULTIREPLICA_DIR` leave replica logs
+in `multireplica-logs/`. A failed job uploads that directory and writes a
+workflow error annotation, including on the nightly run. The check is not in
+the weekly release's required set: a version-bump pull request does not touch
+these paths, so the job does not run on it.

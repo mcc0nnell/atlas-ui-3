@@ -24,7 +24,7 @@ from urllib.parse import urlencode
 import httpx
 import pytest
 from harness.cluster import Cluster
-from harness.infra import freeze_container, thaw_container
+from harness.infra import freeze_redis, redis_outage_skip_reason, thaw_redis
 from harness.mock_oidc_idp import CLIENT_ID, CLIENT_SECRET, MockOIDCProvider
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
@@ -299,15 +299,15 @@ def test_repeated_unfinished_logins_stop_redirecting(oidc_cluster):
 
 
 def test_redis_outage_fails_closed_without_a_login_loop(oidc_cluster):
-    container = oidc_cluster.infra.redis_container
-    if not container:
-        pytest.skip("needs the harness's own Redis container to freeze")
+    reason = redis_outage_skip_reason(oidc_cluster.infra)
+    if reason:
+        pytest.skip(reason)
     a, b, c = oidc_cluster.replicas
     browser = _browser()
     login(browser, a, oidc_cluster.new_user(), oidc_cluster)
     cookie_before = dict(browser.cookies)
 
-    freeze_container(container)
+    freeze_redis(oidc_cluster.infra)
     try:
         api = browser.get(f"{c.url}/api/auth/oidc/status", timeout=30)
         page = browser.get(
@@ -322,7 +322,7 @@ def test_redis_outage_fails_closed_without_a_login_loop(oidc_cluster):
             except ConnectionClosed as exc:
                 ws_close = exc.rcvd.code if exc.rcvd else None
     finally:
-        thaw_container(container)
+        thaw_redis(oidc_cluster.infra)
 
     assert api.status_code == 503, api.text
     assert page.status_code == 503, page.text
