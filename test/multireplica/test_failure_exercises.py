@@ -7,9 +7,10 @@ replica, and as ``[COORD]`` log lines naming that replica. These pass on main;
 they guard the observability contract documented in
 ``docs/admin/multi-replica-observability.md``.
 
-The dependency outages freeze the harness's own podman containers
-(``podman pause``), so they are skipped when the suite runs against supplied
-``ATLAS_TEST_*_URL`` servers it must not touch.
+Redis outages freeze the harness's own container (``podman pause``) or, when
+``ATLAS_TEST_REDIS_CLIENT_PAUSE=1``, a supplied Redis (``CLIENT PAUSE ALL``).
+PostgreSQL outages still need the harness container, so that test skips
+against a supplied server.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import time
 
 import pytest
 from harness.cluster import directive
-from harness.infra import freeze_container, thaw_container
+from harness.infra import freeze_container, freeze_redis, redis_outage_skip_reason, thaw_container, thaw_redis
 
 # Generous: on a loaded machine a bounded probe can time out once on its own,
 # and recovery waits for the next probe after the container thaws.
@@ -122,8 +123,10 @@ def _require_container(name):
 
 
 def test_redis_outage_is_visible_and_recovers(cluster):
-    container = _require_container(cluster.infra.redis_container)
-    freeze_container(container)
+    reason = redis_outage_skip_reason(cluster.infra)
+    if reason:
+        pytest.skip(reason)
+    freeze_redis(cluster.infra)
     try:
         health = _wait(
             lambda: (h := cluster.health(cluster.a))["status"] == "degraded"
@@ -136,7 +139,7 @@ def test_redis_outage_is_visible_and_recovers(cluster):
               "/admin/coordination attributing the outage to Redis")
         _wait(lambda: _log_lines(cluster.a, "event=dependency_down", "dependency=redis"), "dependency_down log")
     finally:
-        thaw_container(container)
+        thaw_redis(cluster.infra)
     _wait(lambda: cluster.health(cluster.a)["status"] == "healthy", "healthy /api/health after Redis returned")
     _wait(lambda: _log_lines(cluster.a, "event=dependency_recovered", "dependency=redis"),
           "dependency_recovered log")

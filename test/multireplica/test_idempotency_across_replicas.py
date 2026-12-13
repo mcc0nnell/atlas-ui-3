@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from harness.cluster import directive
-from harness.infra import freeze_container, thaw_container
+from harness.infra import freeze_redis, redis_outage_skip_reason, thaw_redis
 
 
 def _conversations(cluster, user):
@@ -97,17 +97,17 @@ def test_a_keyless_launch_is_never_deduplicated(cluster):
 
 
 def test_redis_outage_refuses_keyed_launches_and_launches_nothing(cluster):
-    container = cluster.infra.redis_container
-    if not container:
-        pytest.fail("this test needs the harness-managed Redis container")
+    reason = redis_outage_skip_reason(cluster.infra)
+    if reason:
+        pytest.skip(reason)
     user = cluster.new_user()
     cluster.ensure_workspace(user)
     message = directive("idem-down", sleep=1)
-    freeze_container(container)
+    freeze_redis(cluster.infra)
     try:
         status, body = cluster.launch(cluster.a, user, message, idempotency_key="down-key")
     finally:
-        thaw_container(container)
+        thaw_redis(cluster.infra)
     assert status == 503, (status, body)
     assert body["detail"]["code"] == "unavailable", body
     # The frozen Redis may still have executed the reserve command it had

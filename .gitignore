@@ -12,6 +12,8 @@ atlas/.env.example
 .work/
 
 .pytest_cache
+# Replica logs from a local run with ATLAS_MULTIREPLICA_DIR=multireplica-logs
+multireplica-logs/
 # Python
 __pycache__/
 *.py[cod]

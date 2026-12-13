@@ -1,6 +1,6 @@
 # Multi-Replica Observability and Failure Exercises
 
-Last updated: 2026-11-04
+Last updated: 2026-12-13
 
 How to see what each Atlas API replica is doing with agent runs and shared
 dependencies, how to break a multi-replica deployment on purpose, and what
@@ -235,4 +235,7 @@ exercises against two real replicas with podman Redis/PostgreSQL (see
 `test/multireplica/README.md`): per-replica `/admin/coordination`, graceful
 stop reported as interrupted on the other replica without replaying a side
 effect, and Redis and PostgreSQL outages (container frozen) visible in health,
-coordination status and logs, then recovered.
+coordination status and logs, then recovered. CI runs the full harness against
+service containers. Redis outages there use `CLIENT PAUSE` instead of pausing
+a container. The PostgreSQL outage exercise skips in that job, because a
+supplied database is not paused.
