@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Last updated: 2026-12-10
+Last updated: 2026-12-13
 
 This project is developed for the U.S. Department of Energy (DOE). Operational security (OPSEC) requirements apply to all project artifacts -- see the Security section for details. Note: `AGENTS.md` is an industry-standard configuration format recognized by all major AI coding agents. The filename itself is not an OPSEC violation.
 
@@ -507,7 +507,7 @@ If a change cannot meet these requirements, call the limitation out explicitly i
 
 ### Multi-replica harness (required for run-coordination PRs)
 
-`bash test/multireplica_tests.sh` starts two real Atlas API processes sharing one Redis and one PostgreSQL (throwaway **podman** containers, or `ATLAS_TEST_REDIS_URL` / `ATLAS_TEST_POSTGRES_URL`) and drives them with pytest; see `test/multireplica/README.md`. It takes about two minutes and is **not** part of `test/atlas_tests.sh` or CI.
+`bash test/multireplica_tests.sh` starts two real Atlas API processes sharing one Redis and one PostgreSQL (throwaway **podman** containers, or `ATLAS_TEST_REDIS_URL` / `ATLAS_TEST_POSTGRES_URL`) and drives them with pytest; see `test/multireplica/README.md`. It takes several minutes and is **not** part of `test/atlas_tests.sh`. CI runs it in its own job (`.github/workflows/multireplica.yml`, issue #1296) on pull requests that touch `atlas/` or `test/multireplica/`, on pushes of those paths to `main` or `develop`, and nightly. That job uses Redis and PostgreSQL service containers (`ATLAS_TEST_REDIS_URL` / `ATLAS_TEST_POSTGRES_URL`) and freezes Redis with `CLIENT PAUSE` (`ATLAS_TEST_REDIS_CLIENT_PAUSE=1`) because a service container cannot be paused. The PostgreSQL outage test still needs a harness container, so it skips there.
 
 A PR that touches any of the following must run it and paste the pytest summary into the PR description (its `test/pr-validation/` script should call it):
 

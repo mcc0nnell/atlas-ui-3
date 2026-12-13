@@ -1,6 +1,6 @@
 # Multi-Replica Staging on Kubernetes/OpenShift
 
-Last updated: 2026-12-09
+Last updated: 2026-12-13
 
 This guide deploys Atlas to a staging cluster as **three independent API
 replicas** sharing one Redis, one PostgreSQL and one S3 store, then checks
@@ -10,8 +10,10 @@ failure drills. It belongs to issue
 [#1129](https://github.com/sandialabs/atlas-ui-3/issues/1129).
 
 This is staging and deployment validation, not a per-PR gate. Changes to run
-coordination are tested per PR by the multi-process harness
-(`bash test/multireplica_tests.sh`, see AGENTS.md "Horizontal Scaling").
+coordination are tested by the multi-process harness
+(`bash test/multireplica_tests.sh`, see AGENTS.md "Horizontal Scaling"),
+including in CI on pull requests that touch `atlas/` or `test/multireplica/`
+and on the nightly run.
 
 ## What gets deployed
 
@@ -220,9 +222,11 @@ example oauth2-proxy or your site's SSO gateway) in front of the
 
 - strip any client-supplied `X-User-Email` and set its own, and add
   `X-Proxy-Secret`;
-- pass WebSocket upgrades on `/ws`. Atlas pings every 30s
+- pass WebSocket upgrades on `/ws`. Atlas pings every 15s
   (`WEBSOCKET_KEEPALIVE_INTERVAL_SECONDS`), so the usual 60s idle timeouts
-  are enough;
+  are enough (keep the proxy idle timeout above the interval;
+  `WEBSOCKET_KEEPALIVE_TIMEOUT_SECONDS` only decides how long Atlas waits for
+  a pong before it closes a dead socket);
 - **not** pin users to a replica: no cookie affinity on the ingress (for
   ingress-nginx, don't set `nginx.ingress.kubernetes.io/affinity`) and on
   OpenShift Routes set

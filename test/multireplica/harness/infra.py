@@ -9,6 +9,13 @@ fails it (see ``conftest.shared_infra``).
 A provided Redis is isolated with a random key prefix and a provided Postgres
 with a fresh database that is dropped afterwards, so the suite never touches
 existing data.
+
+Outage tests freeze Redis. A container this harness started is paused with
+``podman pause``. A Redis reached through ``ATLAS_TEST_REDIS_URL`` (GitHub
+Actions service containers cannot be paused) is frozen with ``CLIENT PAUSE
+ALL`` only when ``ATLAS_TEST_REDIS_CLIENT_PAUSE=1``. That command blocks every
+client on the instance, so the flag belongs on a disposable server. PostgreSQL
+outages still require a harness container: a supplied server is left alone.
 """
 
 from __future__ import annotations
@@ -26,6 +33,18 @@ from .manifest import record_container
 
 REDIS_IMAGE = os.environ.get("ATLAS_TEST_REDIS_IMAGE", "docker.io/library/redis:7-alpine")
 POSTGRES_IMAGE = os.environ.get("ATLAS_TEST_POSTGRES_IMAGE", "docker.io/library/postgres:16-alpine")
+
+# Opt in to freezing a supplied Redis with CLIENT PAUSE. Unset, the suite
+# will not pause a Redis it did not start.
+REDIS_CLIENT_PAUSE_ENV = "ATLAS_TEST_REDIS_CLIENT_PAUSE"
+# How long CLIENT PAUSE ALL lasts. Redis 7.0 also pauses CLIENT UNPAUSE, so
+# thaw cannot always end the outage early: it tries UNPAUSE, and if that
+# blocks, waits this long. Long enough for the outage checks (Redis command
+# timeouts are a few seconds; the visibility waits are up to a minute).
+CLIENT_PAUSE_MS = 90_000
+# When the current CLIENT PAUSE expires (monotonic seconds). 0 when Redis is
+# not paused. A one-element list so every thaw updates the same clock.
+_client_pause_until = [0.0]
 
 
 class InfraUnavailable(RuntimeError):
@@ -211,3 +230,115 @@ def thaw_container(name: str) -> None:
     result = subprocess.run([_podman(), "unpause", name], capture_output=True, text=True, timeout=60)
     if result.returncode != 0 and "not paused" not in result.stderr:
         raise InfraUnavailable(f"podman unpause {name} failed: {result.stderr.strip()}")
+
+
+def client_pause_enabled() -> bool:
+    return os.environ.get(REDIS_CLIENT_PAUSE_ENV, "").strip() == "1"
+
+
+def redis_outage_possible(infra: SharedInfra) -> bool:
+    """True when this process can freeze Redis for an outage test."""
+    return bool(infra.redis_container) or client_pause_enabled()
+
+
+def redis_outage_skip_reason(infra: SharedInfra) -> Optional[str]:
+    """Why a Redis outage test should skip, or None when it can run."""
+    if redis_outage_possible(infra):
+        return None
+    return (
+        "Redis outage needs the harness's own container, or "
+        f"{REDIS_CLIENT_PAUSE_ENV}=1 on a disposable Redis "
+        "(CLIENT PAUSE blocks every client on that instance)"
+    )
+
+
+def freeze_redis(infra: SharedInfra) -> None:
+    """Stop Redis from answering.
+
+    A harness container is ``podman pause``d (the port stays open and never
+    replies). A supplied Redis, when ``ATLAS_TEST_REDIS_CLIENT_PAUSE=1``, is
+    paused with ``CLIENT PAUSE <ms> ALL`` so reads including PING block until
+    ``thaw_redis`` or the pause expires. WRITE mode is not enough: health
+    probes would keep succeeding.
+    """
+    if infra.redis_container:
+        freeze_container(infra.redis_container)
+        return
+    if not client_pause_enabled():
+        raise InfraUnavailable(redis_outage_skip_reason(infra) or "Redis cannot be frozen")
+    _redis_client_pause(infra.redis_url)
+
+
+def thaw_redis(infra: SharedInfra) -> None:
+    """Undo ``freeze_redis``. A Redis that is not paused is left as it is."""
+    if infra.redis_container:
+        thaw_container(infra.redis_container)
+        return
+    if client_pause_enabled():
+        _redis_client_unpause(infra.redis_url)
+
+
+def _redis_admin(url: str, socket_timeout: float = 10):
+    import redis
+
+    return redis.Redis.from_url(
+        url, socket_connect_timeout=5, socket_timeout=socket_timeout
+    )
+
+
+def _redis_client_pause(url: str) -> None:
+    client = _redis_admin(url)
+    try:
+        client.execute_command("CLIENT", "PAUSE", CLIENT_PAUSE_MS, "ALL")
+    except Exception as exc:
+        raise InfraUnavailable(f"CLIENT PAUSE failed: {exc}") from exc
+    finally:
+        client.close()
+    _client_pause_until[0] = time.monotonic() + CLIENT_PAUSE_MS / 1000.0
+
+
+def _pause_timeout(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return "timeout" in text or "timed out" in text
+
+
+def _redis_client_unpause(url: str) -> None:
+    """Resume a Redis frozen with ``CLIENT PAUSE ALL``.
+
+    On current Redis 7 the pause covers every connection, including one that
+    sends ``CLIENT UNPAUSE``, so that command waits until the pause ends.
+    Try it with a short timeout (it returns immediately on a server that
+    still accepts it). Otherwise wait until the pause expires and PING works.
+    """
+    client = _redis_admin(url, socket_timeout=2)
+    try:
+        client.execute_command("CLIENT", "UNPAUSE")
+        _client_pause_until[0] = 0.0
+        return
+    except Exception as exc:
+        text = str(exc).lower()
+        if "not paused" in text or "no pause" in text:
+            _client_pause_until[0] = 0.0
+            return
+        if not _pause_timeout(exc):
+            raise InfraUnavailable(f"CLIENT UNPAUSE failed: {exc}") from exc
+    finally:
+        client.close()
+
+    remaining = _client_pause_until[0] - time.monotonic()
+    if remaining > 0:
+        time.sleep(remaining + 0.5)
+    deadline = time.monotonic() + 15
+    last: Optional[BaseException] = None
+    while time.monotonic() < deadline:
+        probe = _redis_admin(url, socket_timeout=2)
+        try:
+            probe.ping()
+            _client_pause_until[0] = 0.0
+            return
+        except Exception as exc:
+            last = exc
+            time.sleep(0.25)
+        finally:
+            probe.close()
+    raise InfraUnavailable(f"Redis did not resume after CLIENT PAUSE: {last}")

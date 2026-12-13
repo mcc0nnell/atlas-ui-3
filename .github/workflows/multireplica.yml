@@ -1,0 +1,152 @@
+name: Multi-replica harness
+
+# Cross-replica regressions (run coordination, leases, idempotency, OIDC
+# sessions) are not covered by the backend unit suite. This job runs
+# test/multireplica_tests.sh against Redis and PostgreSQL service containers
+# so the runner does not need podman (issue #1296).
+#
+# Pull requests run it when they touch the backend or the harness. Pushes of
+# those paths to main or develop run it again on the merged commit. A nightly
+# run covers everything else and fails the workflow when the suite fails
+# (the failure is annotated and replica logs are uploaded). It is not a
+# release-required check: a version-bump PR does not touch these paths, so
+# requiring the check would stall release-weekly.yml.
+
+on:
+  pull_request:
+    branches: [main]
+    paths: &multireplica_paths
+      - 'atlas/**'
+      - 'test/multireplica/**'
+      - 'test/multireplica_tests.sh'
+      - '.github/workflows/multireplica.yml'
+  push:
+    branches: [main, develop]
+    paths: *multireplica_paths
+  schedule:
+    # Nightly, offset from the top of the hour. Failures fail the workflow.
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: multireplica-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  multireplica:
+    name: multi-replica
+    runs-on: ubuntu-latest
+    # Own budget, separate from the 15-minute backend unit step in ci.yml.
+    # The suite itself is several minutes; the rest is dependency install.
+    timeout-minutes: 30
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --label atlas-ci=redis
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: atlas
+          POSTGRES_PASSWORD: atlas
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --label atlas-ci=postgres
+          --health-cmd "pg_isready -U atlas -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      ATLAS_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+      ATLAS_TEST_POSTGRES_URL: postgresql://atlas:atlas@127.0.0.1:5432/postgres
+      # Service containers cannot be podman-paused. CLIENT PAUSE ALL freezes
+      # this job's Redis only; the flag must not point at a shared server.
+      ATLAS_TEST_REDIS_CLIENT_PAUSE: "1"
+      ATLAS_MULTIREPLICA_KEEP: "1"
+      ATLAS_MULTIREPLICA_DIR: ${{ github.workspace }}/multireplica-logs
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.14'
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        enable-cache: true
+
+    - name: Install the project
+      run: uv sync --frozen --extra dev
+
+    - name: Raise PostgreSQL max_connections
+      # The podman harness starts Postgres with max_connections=200. The
+      # image default (100) is tight once both replica clusters are up:
+      # each process may open pool_size + max_overflow connections (15).
+      # max_connections applies only after a restart.
+      run: |
+        set -euo pipefail
+        mapfile -t ids < <(docker ps -q --filter label=atlas-ci=postgres)
+        if [ "${#ids[@]}" -ne 1 ]; then
+          echo "expected one postgres service container, found ${#ids[@]}" >&2
+          docker ps >&2
+          exit 1
+        fi
+        cid="${ids[0]}"
+        docker exec "$cid" psql -U atlas -d postgres -v ON_ERROR_STOP=1 \
+          -c "ALTER SYSTEM SET max_connections = 200;" \
+          -c "ALTER SYSTEM SET fsync = off;"
+        docker restart "$cid"
+        for _ in $(seq 1 60); do
+          if docker exec "$cid" pg_isready -U atlas -d postgres; then
+            exit 0
+          fi
+          sleep 1
+        done
+        echo "postgres did not become ready after restart" >&2
+        exit 1
+
+    - name: Run multi-replica harness
+      timeout-minutes: 20
+      run: |
+        set -o pipefail
+        bash test/multireplica_tests.sh --color=no | tee "${RUNNER_TEMP}/multireplica-pytest.txt"
+
+    - name: Fail on unexpected skips
+      # Pytest exits 0 when the only miss is a skip. The PostgreSQL outage
+      # test is the one expected skip; a skipped Redis or OIDC check is a
+      # hole in the gate.
+      run: python test/multireplica/ci_skips.py "${RUNNER_TEMP}/multireplica-pytest.txt"
+
+    - name: Upload replica logs
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: multireplica-replica-logs
+        path: multireplica-logs
+        retention-days: 14
+        if-no-files-found: ignore
+
+    - name: Report harness failure
+      if: failure()
+      run: |
+        echo "::error::Multi-replica job failed (${{ github.event_name }}). Replica logs are in the multireplica-replica-logs artifact when the suite started."
+        {
+          echo "## Multi-replica job failed"
+          echo ""
+          echo "Event: \`${{ github.event_name }}\`."
+          echo "When the suite ran, replica logs are uploaded as \`multireplica-replica-logs\` (\`ATLAS_MULTIREPLICA_KEEP=1\`)."
+        } >> "$GITHUB_STEP_SUMMARY"
