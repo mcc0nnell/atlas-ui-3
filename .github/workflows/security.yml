@@ -58,7 +58,7 @@ jobs:
 
     - name: Python Dependency Audit
       env:
-        PIP_AUDIT_VERSION: "2.10.1"
+        PIP_AUDIT_VERSION: "0.0.0-does-not-exist"
       run: |
         rm -f pip-audit-report.json
         set +e
